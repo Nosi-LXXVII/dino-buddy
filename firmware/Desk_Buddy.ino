@@ -1,0 +1,623 @@
+// RoboEyes_QMI8658_Full_Sketch_ShakeOnlyDizzy.ino
+// - LCD pins locked to your board
+// - QMI8658 on I2C: SDA=11, SCL=10
+// - HAPPY (green), ANGRY (red + micro-shake) after 10 min idle, SLEEP after 15 min idle
+// - DIZZY requires a REAL shake (tap-resistant), green spirals on black (no blocks)
+// - Smooth blink easing, minimal redraw (no flicker), backlight breath in sleep
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <Arduino_GFX_Library.h>
+#include <QMI8658.h>
+#include <math.h>
+
+/* ===================== HELPERS ===================== */
+static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static inline uint32_t randBetween(uint32_t a, uint32_t b) { return a + (uint32_t)random((long)(b - a + 1)); }
+
+/* ===================== LCD (LOCKED) ===================== */
+#define LCD_DC   4
+#define LCD_CS   5
+#define LCD_SCK  6
+#define LCD_MOSI 7
+#define LCD_RST  8
+#define LCD_BL   15
+
+#define LCD_WIDTH  240
+#define LCD_HEIGHT 280
+#define ROTATION 0
+#define X_OFFSET 0
+#define Y_OFFSET 20
+
+/* ===================== BUZZER ===================== */
+#define BUZZER_PIN 42
+
+/* ===================== QMI8658 (YOUR CHART) ===================== */
+#define QMI_SCL 10
+#define QMI_SDA 11
+
+/* ===================== COLORS (avoid GREEN/RED macro collisions) ===================== */
+static const uint16_t COL_BG     = 0x0000;
+static const uint16_t COL_HAPPY  = 0xFFFF; // white
+static const uint16_t COL_ANGRY  = 0xF800; // red
+static const uint16_t COL_RING   = 0xFFFF; // optional ring
+static const uint16_t COL_SPIRAL = 0x07E0; // spiral green
+
+/* ===================== DISPLAY ===================== */
+Arduino_DataBus *bus = new Arduino_ESP32SPI(
+  LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, GFX_NOT_DEFINED, 0
+);
+Arduino_GFX *gfx = new Arduino_ST7789(
+  bus, LCD_RST, ROTATION, true,
+  LCD_WIDTH, LCD_HEIGHT,
+  X_OFFSET, Y_OFFSET
+);
+
+/* ===================== IMU ===================== */
+QMI8658 imu;
+bool imuOK = false;
+
+/* ===================== BACKLIGHT PWM (ESP32 core v3-safe) ===================== */
+static bool blPWM = false;
+static uint8_t blNow = 255;
+
+static void backlightInit() {
+  blPWM = (ledcAttach(LCD_BL, 20000, 8) != 0);
+  if (!blPWM) {
+    pinMode(LCD_BL, OUTPUT);
+    digitalWrite(LCD_BL, HIGH);
+  } else {
+    ledcWrite(LCD_BL, 255);
+  }
+  blNow = 255;
+}
+static void setBacklight(uint8_t v) {
+  if (v == blNow) return;
+  blNow = v;
+  if (blPWM) ledcWrite(LCD_BL, v);
+  else digitalWrite(LCD_BL, v ? HIGH : LOW);
+}
+
+/* ===================== BEEP ===================== */
+static void beepStop() { noTone(BUZZER_PIN); }
+static void beepHappy() { tone(BUZZER_PIN, 1100, 90); delay(110); tone(BUZZER_PIN, 1400, 110); delay(130); beepStop(); }
+static void beepAngry() { tone(BUZZER_PIN, 220, 140); delay(160); tone(BUZZER_PIN, 180, 170); delay(190); beepStop(); }
+static void beepDizzy() { tone(BUZZER_PIN, 900, 60); delay(70); tone(BUZZER_PIN, 700, 70); delay(90); beepStop(); }
+
+/* ===================== MOOD ===================== */
+#define MOOD_HAPPY 0
+#define MOOD_ANGRY 1
+#define MOOD_SLEEP 2
+#define MOOD_DIZZY 3
+
+uint8_t mood = MOOD_HAPPY;
+uint8_t prevMood = 255;
+
+/* ===================== TIMING ===================== */
+static const uint32_t ANGRY_AFTER_MS = 10UL * 60UL * 1000UL;  // 10 minutes
+static const uint32_t SLEEP_AFTER_MS = 15UL * 60UL * 1000UL;  // 15 minutes
+
+static const uint32_t DIZZY_DURATION_MS = 6000;
+static uint32_t dizzyUntil = 0;
+
+static const uint32_t FRAME_MS_AWAKE = 22;
+static const uint32_t FRAME_MS_SLEEP = 45;
+static const uint32_t FRAME_MS_DIZZY = 18;
+
+/* ===================== EYES ===================== */
+static const int EYE_SIZE = 78;
+static const int EYE_GAP  = 14;
+static const int EYE_RAD  = 16;
+
+/* ===================== LOOK ===================== */
+static const int LOOK_X_MAX = 18;
+static const int LOOK_Y_MAX = 10;
+static const int LOOK_STEP  = 1;
+
+static int curX=0, curY=0, tgtX=0, tgtY=0;
+static int prevX=0, prevY=0;
+
+static void pickNewLook() { tgtX = random(-LOOK_X_MAX, LOOK_X_MAX + 1); tgtY = random(-LOOK_Y_MAX, LOOK_Y_MAX + 1); }
+static void stepLook() {
+  if (curX < tgtX) curX += LOOK_STEP;
+  if (curX > tgtX) curX -= LOOK_STEP;
+  if (curY < tgtY) curY += LOOK_STEP;
+  if (curY > tgtY) curY -= LOOK_STEP;
+}
+
+/* ===================== Angry micro-shake ===================== */
+static int shakeX = 0, shakeY = 0;
+static int prevShakeX = 0, prevShakeY = 0;
+static uint32_t nextShakeMs = 0;
+
+static void updateAngryShake(uint32_t now) {
+  if (mood != MOOD_ANGRY) {
+    shakeX = shakeY = 0;
+    prevShakeX = prevShakeY = 0;
+    nextShakeMs = now;
+    return;
+  }
+  if (now < nextShakeMs) return;
+  nextShakeMs = now + randBetween(35, 70);
+  prevShakeX = shakeX; prevShakeY = shakeY;
+  shakeX = (int)random(-1, 2);
+  shakeY = (int)random(-1, 2);
+}
+
+/* ===================== BLINK (smooth) ===================== */
+enum BlinkState { OPEN, CLOSING, HOLDING, OPENING };
+BlinkState blinkState = OPEN;
+uint32_t phaseStart = 0;
+uint32_t nextBlink  = 0;
+int prevOpenPct = -1;
+
+static float easeInOut01(float x) {
+  if (x < 0.0f) x = 0.0f;
+  if (x > 1.0f) x = 1.0f;
+  return 0.5f - 0.5f * cosf(3.14159265f * x);
+}
+static void scheduleNextBlink(uint32_t now) {
+  if (mood == MOOD_ANGRY) nextBlink = now + randBetween(1800, 4500);
+  else                   nextBlink = now + randBetween(5000, 15000);
+}
+static int blinkOpenPct(uint32_t now) {
+  uint32_t dt = now - phaseStart;
+  uint32_t closeMs = (mood == MOOD_ANGRY) ? 110 : 140;
+  uint32_t holdMs  = (mood == MOOD_ANGRY) ?  60 :  80;
+  uint32_t openMs  = (mood == MOOD_ANGRY) ? 130 : 160;
+
+  switch (blinkState) {
+    case OPEN:     return 100;
+    case CLOSING:  return (int)(100.0f * (1.0f - easeInOut01((float)dt / (float)closeMs)));
+    case HOLDING:  return 0;
+    case OPENING:  return (int)(100.0f * (easeInOut01((float)dt / (float)openMs)));
+  }
+  return 100;
+}
+
+/* ===================== DRAW (NORMAL) ===================== */
+static void clearEyeRegion(int offX, int offY) {
+  int w = gfx->width(), h = gfx->height();
+  int pairW = EYE_SIZE * 2 + EYE_GAP;
+  int baseX = (w - pairW) / 2 + offX;
+  int baseY = (h - EYE_SIZE) / 2 + offY;
+  const int PAD = 10;
+  gfx->fillRect(baseX - PAD, baseY - PAD, pairW + PAD*2, EYE_SIZE + PAD*2, COL_BG);
+}
+
+// Used ONLY on mode switches (removes leftover rounded-rect pads before dizzy circles)
+static void clearFullEyePads() {
+  int w = gfx->width(), h = gfx->height();
+  int pairW = EYE_SIZE * 2 + EYE_GAP;
+  int baseX = (w - pairW) / 2;
+  int baseY = (h - EYE_SIZE) / 2;
+  const int PAD = 16;
+  gfx->fillRect(baseX - PAD, baseY - PAD, pairW + PAD*2, EYE_SIZE + PAD*2, COL_BG);
+}
+
+static void drawHappyRectEyes(int eyeH, int offX, int offY, uint16_t color) {
+  eyeH = clampi(eyeH, 1, EYE_SIZE);
+  int w = gfx->width(), h = gfx->height();
+  int pairW = EYE_SIZE * 2 + EYE_GAP;
+  int baseX = (w - pairW) / 2 + offX;
+  int baseY = (h - EYE_SIZE) / 2 + offY + (EYE_SIZE - eyeH);
+  int rad = min(EYE_RAD, eyeH / 2);
+  gfx->fillRoundRect(baseX, baseY, EYE_SIZE, eyeH, rad, color);
+  gfx->fillRoundRect(baseX + EYE_SIZE + EYE_GAP, baseY, EYE_SIZE, eyeH, rad, color);
+}
+
+static void drawAngryRectEyes(int eyeH, int offX, int offY, uint16_t color) {
+  eyeH = clampi(eyeH, 1, EYE_SIZE);
+  int w = gfx->width(), h = gfx->height();
+  int pairW = EYE_SIZE * 2 + EYE_GAP;
+  int leftX  = (w - pairW) / 2 + offX;
+  int rightX = leftX + EYE_SIZE + EYE_GAP;
+  int baseY = (h - EYE_SIZE) / 2 + offY + (EYE_SIZE - eyeH);
+  int rad = min(EYE_RAD, eyeH / 2);
+
+  gfx->fillRoundRect(leftX,  baseY, EYE_SIZE, eyeH, rad, color);
+  gfx->fillRoundRect(rightX, baseY, EYE_SIZE, eyeH, rad, color);
+
+  int sl = max(10, EYE_SIZE / 4);
+  int sh = max(8,  eyeH / 2);
+  gfx->fillTriangle(leftX + EYE_SIZE - sl, baseY, leftX + EYE_SIZE, baseY, leftX + EYE_SIZE, baseY + sh, COL_BG);
+  gfx->fillTriangle(rightX, baseY, rightX + sl, baseY, rightX, baseY + sh, COL_BG);
+}
+
+static void drawSleepLines(int lineH, int offX, int offY, uint16_t color) {
+  lineH = clampi(lineH, 2, 10);
+  int w = gfx->width(), h = gfx->height();
+  int pairW = EYE_SIZE * 2 + EYE_GAP;
+  int baseX = (w - pairW) / 2 + offX;
+  int baseY = (h - EYE_SIZE) / 2 + offY;
+  int y = baseY + (EYE_SIZE / 2) - (lineH / 2);
+  int rad = min(EYE_RAD, lineH / 2);
+  gfx->fillRoundRect(baseX, y, EYE_SIZE, lineH, rad, color);
+  gfx->fillRoundRect(baseX + EYE_SIZE + EYE_GAP, y, EYE_SIZE, lineH, rad, color);
+}
+
+/* ===================== DIZZY (GREEN SPIRALS, BLACK BG, NO BLOCKS) ===================== */
+static void drawSpiralClipped(int cx, int cy, int turns, int rMax, float phaseRad, int clipR, uint16_t col) {
+  const int SEG = 120;
+  float aStart = phaseRad;
+  float aEnd   = phaseRad + (float)turns * 2.0f * 3.14159265f;
+
+  float px = (float)cx, py = (float)cy;
+
+  for (int i = 0; i <= SEG; i++) {
+    float t = (float)i / (float)SEG;
+    float a = aStart + (aEnd - aStart) * t;
+    float r = (float)rMax * t;
+
+    float x = (float)cx + cosf(a) * r;
+    float y = (float)cy + sinf(a) * r;
+
+    float dx = x - (float)cx;
+    float dy = y - (float)cy;
+
+    if ((dx*dx + dy*dy) <= (float)(clipR*clipR)) {
+      gfx->drawLine((int)px, (int)py, (int)x, (int)y, col);
+      gfx->drawLine((int)px + 1, (int)py, (int)x + 1, (int)y, col);
+    }
+
+    px = x; py = y;
+  }
+  gfx->fillCircle(cx, cy, 2, col);
+}
+
+static void clearDizzyCircles(int offX, int offY) {
+  int w = gfx->width(), h = gfx->height();
+  int pairW = EYE_SIZE * 2 + EYE_GAP;
+  int baseX = (w - pairW) / 2 + offX;
+  int baseY = (h - EYE_SIZE) / 2 + offY;
+
+  int leftCX  = baseX + EYE_SIZE / 2;
+  int rightCX = baseX + EYE_SIZE + EYE_GAP + EYE_SIZE / 2;
+  int cY      = baseY + EYE_SIZE / 2;
+
+  int R = (EYE_SIZE / 2) - 2;
+  gfx->fillCircle(leftCX,  cY, R, COL_BG);
+  gfx->fillCircle(rightCX, cY, R, COL_BG);
+}
+
+static void drawDizzyEyes(uint32_t now, int offX, int offY) {
+  int w = gfx->width(), h = gfx->height();
+  int pairW = EYE_SIZE * 2 + EYE_GAP;
+  int baseX = (w - pairW) / 2 + offX;
+  int baseY = (h - EYE_SIZE) / 2 + offY;
+
+  int leftCX  = baseX + EYE_SIZE / 2;
+  int rightCX = baseX + EYE_SIZE + EYE_GAP + EYE_SIZE / 2;
+  int cY      = baseY + EYE_SIZE / 2;
+
+  int R     = (EYE_SIZE / 2) - 2;
+  int clipR = R - 3;
+  int rMax  = clipR - 2;
+
+  // optional thin ring (white). comment out if you want ring gone.
+  gfx->drawCircle(leftCX,  cY, R,   COL_RING);
+  gfx->drawCircle(leftCX,  cY, R-1, COL_RING);
+  gfx->drawCircle(rightCX, cY, R,   COL_RING);
+  gfx->drawCircle(rightCX, cY, R-1, COL_RING);
+
+  float phase = (float)now * 0.010f;
+  int turns = 3;
+
+  drawSpiralClipped(leftCX,  cY, turns, rMax,  phase, clipR, COL_SPIRAL);
+  drawSpiralClipped(rightCX, cY, turns, rMax, -phase, clipR, COL_SPIRAL);
+}
+
+/* ===================== ACCEL SAMPLING ===================== */
+static uint32_t lastAccelPoll = 0;
+static bool accelInit = false;
+static float lastAx = 0, lastAy = 0, lastAz = 0;
+
+// Wake is still fairly easy (for sleep). Dizzy is HARD (shake-only).
+static const float WAKE_DELTA_MS2  = 0.18f;
+static const float WAKE_DELTA_MG   = 35.0f;
+
+// Tougher spikes so taps won’t trigger
+static const float SHAKE_DELTA_MS2 = 0.95f;
+static const float SHAKE_DELTA_MG  = 220.0f;
+
+static bool sampleAccel(uint32_t now, uint32_t pollMs,
+                        float &ax, float &ay, float &az,
+                        float &dsum, bool &looksMg)
+{
+  dsum = 0.0f;
+  looksMg = false;
+
+  if (!imuOK) return false;
+  if (now - lastAccelPoll < pollMs) return false;
+  lastAccelPoll = now;
+
+  bool ok = imu.readAccel(ax, ay, az);
+  if (!ok) return false;
+
+  float mag = fabsf(ax) + fabsf(ay) + fabsf(az);
+  looksMg = (mag > 200.0f);
+
+  if (!accelInit) {
+    lastAx = ax; lastAy = ay; lastAz = az;
+    accelInit = true;
+    dsum = 0.0f;
+    return true;
+  }
+
+  float dx = fabsf(ax - lastAx);
+  float dy = fabsf(ay - lastAy);
+  float dz = fabsf(az - lastAz);
+
+  // baseline smoothing
+  lastAx = 0.85f * lastAx + 0.15f * ax;
+  lastAy = 0.85f * lastAy + 0.15f * ay;
+  lastAz = 0.85f * lastAz + 0.15f * az;
+
+  dsum = dx + dy + dz;
+  return true;
+}
+
+/* ===================== APP ===================== */
+uint32_t lastActive = 0;
+uint32_t sleepStarted = 0;
+
+static int prevEyeH = -999;
+static uint16_t prevEyeColor = 0;
+
+static void forceRedraw() {
+  prevMood = 255;
+  prevOpenPct = -1;
+  prevEyeH = -999;
+  prevEyeColor = 0;
+  prevShakeX = prevShakeY = 0;
+}
+
+/* ===================== SETUP ===================== */
+void setup() {
+  Serial.begin(115200);
+  delay(150);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  backlightInit();
+  setBacklight(255);
+
+  if (!gfx->begin()) while (1) delay(100);
+  gfx->fillScreen(COL_BG);
+
+  randomSeed((uint32_t)esp_random());
+
+  Wire.begin(QMI_SDA, QMI_SCL);
+  Wire.setClock(400000);
+
+  imuOK = imu.begin(QMI_SDA, QMI_SCL);
+  Serial.printf("imuOK=%d\n", imuOK ? 1 : 0);
+
+  if (imuOK) {
+    imu.enableSensors(QMI8658_ENABLE_ACCEL);
+    imu.enableWakeOnMotion(32); // optional
+    Serial.println("QMI8658 OK (accel enabled)");
+  } else {
+    Serial.println("QMI8658 NOT FOUND");
+  }
+
+  uint32_t now = millis();
+  lastActive = now;
+
+  mood = MOOD_HAPPY;
+  blinkState = OPEN;
+  phaseStart = now;
+  scheduleNextBlink(now);
+  pickNewLook();
+
+  clearEyeRegion(0, 0);
+  drawHappyRectEyes(EYE_SIZE, 0, 0, COL_HAPPY);
+
+  prevEyeH = EYE_SIZE;
+  prevEyeColor = COL_HAPPY;
+  prevMood = MOOD_HAPPY;
+
+  beepHappy();
+}
+
+/* ===================== LOOP ===================== */
+void loop() {
+  uint32_t now = millis();
+
+  float ax=0, ay=0, az=0, dsum=0;
+  bool looksMg = false;
+
+  uint32_t pollMs = (mood == MOOD_SLEEP) ? 25 : 60;
+  bool gotSample = sampleAccel(now, pollMs, ax, ay, az, dsum, looksMg);
+
+  /* -------- DIZZY trigger (shake-only, tap resistant) -------- */
+  static uint8_t shakeHits = 0;
+  static uint32_t shakeWindowStart = 0;
+  static uint32_t shakeCooldownUntil = 0;
+
+  const uint32_t SHAKE_WINDOW_MS = 400;     // hits must be tight (shake rhythm)
+  const uint32_t SHAKE_COOLDOWN_MS = 1000;   // prevents re-trigger spam
+  const uint8_t  SHAKE_REQUIRED_HITS = 7;   // higher = harder to trigger (tap-resistant)
+
+  if (gotSample && (int32_t)(now - shakeCooldownUntil) >= 0) {
+    float shakeThr = looksMg ? SHAKE_DELTA_MG : SHAKE_DELTA_MS2;
+    bool spike = (dsum > shakeThr);
+
+    if (spike) {
+      if (shakeHits == 0) shakeWindowStart = now;
+      shakeHits++;
+
+      // If window expired, restart counting (single tap won't accumulate)
+      if (now - shakeWindowStart > SHAKE_WINDOW_MS) {
+        shakeWindowStart = now;
+        shakeHits = 1;
+      }
+    } else {
+      // If we drifted past window with no spikes, reset
+      if (shakeHits > 0 && (now - shakeWindowStart > SHAKE_WINDOW_MS)) shakeHits = 0;
+    }
+  }
+
+  if (shakeHits >= SHAKE_REQUIRED_HITS) {
+    shakeHits = 0;
+    shakeCooldownUntil = now + SHAKE_COOLDOWN_MS;
+
+    dizzyUntil = now + DIZZY_DURATION_MS;
+    if (mood != MOOD_DIZZY) {
+      mood = MOOD_DIZZY;
+
+      // KEY FIX: wipe old rounded-rect pads so there are NO blocks behind spirals
+      clearFullEyePads();
+
+      forceRedraw();
+      setBacklight(255);
+      beepDizzy();
+    }
+    lastActive = now;
+  }
+
+  if (mood == MOOD_DIZZY && (int32_t)(now - dizzyUntil) >= 0) {
+    mood = MOOD_HAPPY;
+    forceRedraw();
+    lastActive = now;
+  }
+
+  /* -------- Wake logic (sleep only) -------- */
+  static uint8_t motionHits = 0;
+  bool motionRaw = false;
+  if (gotSample) {
+    float wakeThr = looksMg ? WAKE_DELTA_MG : WAKE_DELTA_MS2;
+    motionRaw = (dsum > wakeThr);
+  }
+
+  // require 2 consecutive hits to wake from sleep (reduces false wakes)
+  if (mood == MOOD_SLEEP) motionHits = motionRaw ? (uint8_t)min(2, motionHits + 1) : 0;
+  else motionHits = 0;
+
+  bool motion = (mood == MOOD_SLEEP) ? (motionHits >= 2) : motionRaw;
+
+  if (motion) {
+    lastActive = now;
+    if (mood == MOOD_SLEEP) {
+      mood = MOOD_HAPPY;
+      setBacklight(255);
+      forceRedraw();
+      blinkState = OPEN;
+      phaseStart = now;
+      scheduleNextBlink(now);
+      pickNewLook();
+      beepHappy();
+    }
+  }
+
+  /* -------- Mood logic (skip during dizzy) -------- */
+  if (mood != MOOD_DIZZY) {
+    uint32_t idle = now - lastActive;
+
+    uint8_t newMood;
+    if (idle >= SLEEP_AFTER_MS) newMood = MOOD_SLEEP;
+    else if (idle >= ANGRY_AFTER_MS) newMood = MOOD_ANGRY;
+    else newMood = MOOD_HAPPY;
+
+    if (newMood != mood) {
+      mood = newMood;
+      forceRedraw();
+      if (mood == MOOD_SLEEP) sleepStarted = now;
+      else if (mood == MOOD_ANGRY) beepAngry();
+    }
+  }
+
+  /* -------- frame pacing -------- */
+  uint32_t frameMS =
+    (mood == MOOD_SLEEP) ? FRAME_MS_SLEEP :
+    (mood == MOOD_DIZZY) ? FRAME_MS_DIZZY :
+    FRAME_MS_AWAKE;
+
+  static uint32_t lastDraw = 0;
+  if (now - lastDraw < frameMS) return;
+  lastDraw = now;
+
+  /* ===================== RENDER ===================== */
+  if (mood == MOOD_DIZZY) {
+    static int prevWobX = 0, prevWobY = 0;
+
+    int wobX = (int)((now / 50) % 3) - 1;
+    int wobY = (int)((now / 70) % 3) - 1;
+
+    // clear last frame circles only (fast, no flashing)
+    clearDizzyCircles(prevWobX, prevWobY);
+
+    // draw current spirals
+    drawDizzyEyes(now, wobX, wobY);
+
+    prevWobX = wobX;
+    prevWobY = wobY;
+
+    setBacklight(255);
+    return;
+  }
+
+  if (mood == MOOD_SLEEP) {
+    // gentle breathing backlight + thin lines
+    float s = 0.5f - 0.5f * cosf(2.0f * 3.14159265f * (float)((now - sleepStarted) % 2200) / 2200.0f);
+    int lineH = 3 + (int)(s * 5.0f);
+    uint8_t bl = 18 + (uint8_t)(s * 40.0f);
+    setBacklight(bl);
+
+    if (lineH != prevEyeH || prevMood != MOOD_SLEEP) {
+      clearEyeRegion(curX, curY);
+      drawSleepLines(lineH, curX, curY, COL_HAPPY);
+      prevEyeH = lineH;
+      prevEyeColor = COL_HAPPY;
+      prevMood = MOOD_SLEEP;
+    }
+    return;
+  }
+
+  // awake
+  setBacklight(255);
+  updateAngryShake(now);
+
+  prevX = curX; prevY = curY;
+  stepLook();
+
+  int openPct = clampi(blinkOpenPct(now), 0, 100);
+  int eyeH = (EYE_SIZE * openPct) / 100;
+  uint16_t color = (mood == MOOD_ANGRY) ? COL_ANGRY : COL_HAPPY;
+
+  bool needDraw =
+    (openPct != prevOpenPct) ||
+    (curX != prevX) || (curY != prevY) ||
+    (prevMood != mood) ||
+    (prevEyeColor != color) ||
+    (shakeX != prevShakeX) || (shakeY != prevShakeY);
+
+  if (needDraw) {
+    clearEyeRegion(prevX + prevShakeX, prevY + prevShakeY);
+
+    if (mood == MOOD_ANGRY) {
+      int angryH = max(1, (eyeH * 78) / 100);
+      drawAngryRectEyes(angryH, curX + shakeX, curY + shakeY, color);
+      prevEyeH = angryH;
+    } else {
+      drawHappyRectEyes(eyeH, curX, curY, color);
+      prevEyeH = eyeH;
+    }
+
+    prevOpenPct = openPct;
+    prevEyeColor = color;
+    prevMood = mood;
+    prevShakeX = shakeX;
+    prevShakeY = shakeY;
+  }
+
+  // blink state machine
+  uint32_t closeMs = (mood == MOOD_ANGRY) ? 110 : 140;
+  uint32_t holdMs  = (mood == MOOD_ANGRY) ?  60 :  80;
+  uint32_t openMs  = (mood == MOOD_ANGRY) ? 130 : 160;
+
+  if (blinkState == OPEN && now >= nextBlink) { pickNewLook(); blinkState = CLOSING; phaseStart = now; }
+  else if (blinkState == CLOSING && (now - phaseStart) >= closeMs) { blinkState = HOLDING; phaseStart = now; }
+  else if (blinkState == HOLDING && (now - phaseStart) >= holdMs) { blinkState = OPENING; phaseStart = now; }
+  else if (blinkState == OPENING && (now - phaseStart) >= openMs) { blinkState = OPEN; phaseStart = now; scheduleNextBlink(now); }
+}
