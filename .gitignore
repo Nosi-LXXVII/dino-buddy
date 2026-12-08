@@ -1,0 +1,24 @@
+# Arduino build files
+*.ino.cpp
+*.ino.cpp.d
+*.elf
+*.bin
+*.map
+
+# Arduino IDE folders
+build/
+dist/
+
+# VS Code
+.vscode/
+
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
