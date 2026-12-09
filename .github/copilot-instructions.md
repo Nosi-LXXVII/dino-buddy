@@ -21,15 +21,23 @@ The project goal is to create two dinosaur companions that:
 Board:
 - Waveshare ESP32-S3-Touch-LCD-1.69
 
-CPU:
-- ESP32-S3 Rev 2
+Verified Hardware Report
+
+Chip Model:
+- ESP32-S3
+
+Chip Revision:
+- 2
+
+CPU Frequency:
 - 240 MHz
 
-Flash:
+Flash Size:
 - 16 MB
 
 PSRAM:
-- Not currently detected
+- ESP.getPsramSize() currently reports 0 bytes.
+- Verify Arduino board settings before assuming PSRAM is unavailable.
 
 Display:
 - ST7789
@@ -110,4 +118,71 @@ Prefer:
   - Touch handling
   - Sound
 
-When proposing changes, explain the reasoning before generating code.
+
+## Verified Working
+
+- Display initialisation
+- ST7789 rendering
+- Animated eyes
+- Sleep mode
+- Angry mode
+- Dizzy mode
+- QMI8658 accelerometer
+- Buzzer
+- Startup greeting screen
+- GitHub repository
+
+## Not Yet Implemented
+
+- Touch support
+- Persistent settings
+- ESP-NOW communication
+- Friendship system
+- Personality system
+
+## Repository Layout
+
+firmware/
+    Desk_Buddy.ino
+
+docs/
+    HARDWARE.md
+
+.github/
+    copilot-instructions.md
+
+## Development Approach
+
+This project is actively running on real hardware.
+
+Before performing large refactors:
+
+- Preserve known-working functionality.
+- Prefer small commits.
+- Prefer incremental changes.
+- Ensure code remains uploadable through Arduino IDE.
+- Explain architectural changes before implementing them.
+
+## Product Vision
+
+This is not intended to be a dashboard.
+
+This project aims to create two dinosaur companions for children.
+
+The primary objective is emotional interaction and personality.
+
+Technical features should support the illusion that the dinosaurs are alive.
+
+## Next Milestone
+
+Implement ESP-NOW discovery.
+
+Two dinos should broadcast their identity periodically.
+
+When another dino is detected:
+
+- Display excitement
+- Play a sound
+- Enter a friend mood
+
+This is currently the highest-priority feature.
