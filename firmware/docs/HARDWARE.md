@@ -1,41 +1,40 @@
 # Dino Buddy Hardware
 
 ## Board
-
 Waveshare ESP32-S3-Touch-LCD-1.69
 
-## Display
+## MCU
+ESP32-S3 Rev 2
 
+## CPU
+240 MHz
+
+## Flash
+16 MB
+
+## PSRAM
+0 MB reported
+
+## Display
 ST7789
 240x280
 
-## Pins
-
-LCD_DC   = 4
-LCD_CS   = 5
-LCD_SCK  = 6
-LCD_MOSI = 7
-LCD_RST  = 8
-LCD_BL   = 15
-
-## Accelerometer
-
+## IMU
 QMI8658
 
-SDA = 11
-SCL = 10
-
 ## Buzzer
-
 GPIO42
 
-## Upload Settings
+## Tested Arduino Settings
 
 Board:
 ESP32S3 Dev Module
 
 Port:
 COM12
+
+Baud:
+115200
 
 ## Libraries
 
