@@ -11,6 +11,9 @@
 #include <QMI8658.h>
 #include <math.h>
 
+String dinoName = "Rex";
+String dinoVersion = "0.2.0";
+
 /* ===================== HELPERS ===================== */
 static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static inline uint32_t randBetween(uint32_t a, uint32_t b) { return a + (uint32_t)random((long)(b - a + 1)); }
@@ -374,8 +377,18 @@ static void forceRedraw() {
 
 /* ===================== SETUP ===================== */
 void setup() {
+
   Serial.begin(115200);
   delay(150);
+
+  Serial.println();
+  Serial.println("====================");
+  Serial.println("Dino Buddy");
+  Serial.print("Name: ");
+  Serial.println(dinoName);
+  Serial.print("Version: ");
+  Serial.println(dinoVersion);
+  Serial.println("====================");
 
   pinMode(BUZZER_PIN, OUTPUT);
 
@@ -383,6 +396,21 @@ void setup() {
   setBacklight(255);
 
   if (!gfx->begin()) while (1) delay(100);
+
+  gfx->fillScreen(COL_BG);
+
+  gfx->setTextColor(COL_HAPPY);
+  gfx->setTextSize(2);
+
+  gfx->setCursor(70, 110);
+  gfx->println("Hi!");
+
+  gfx->setCursor(45, 150);
+  gfx->print("I'm ");
+  gfx->println(dinoName);
+
+  delay(2000);
+
   gfx->fillScreen(COL_BG);
 
   randomSeed((uint32_t)esp_random());
@@ -418,6 +446,8 @@ void setup() {
   prevMood = MOOD_HAPPY;
 
   beepHappy();
+  Serial.print("Hello! I am ");
+  Serial.println(dinoName);
 }
 
 /* ===================== LOOP ===================== */
