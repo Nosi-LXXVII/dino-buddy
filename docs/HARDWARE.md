@@ -54,3 +54,47 @@ QMI8658
 - Touch interaction
 - ESP-NOW friend discovery
 - Friendship system
+
+## Touch Controller
+
+Controller:
+- CST816T
+
+Address:
+- 0x15
+
+Pins:
+- SDA = GPIO11
+- SCL = GPIO10
+- RST = GPIO13
+- INT = GPIO14
+
+Shared I2C Bus:
+- CST816T
+- QMI8658
+- PCF85063
+
+## Verified Shared I2C Bus
+
+GPIO10 = SCL
+GPIO11 = SDA
+
+Devices:
+
+- QMI8658 IMU
+- CST816T Touch Controller
+- PCF85063 RTC
+
+## Touch Controller
+
+Model:
+- CST816T
+
+Address:
+- 0x15
+
+Reset:
+- GPIO13
+
+Interrupt:
+- GPIO14

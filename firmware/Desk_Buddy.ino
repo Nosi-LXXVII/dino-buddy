@@ -8,8 +8,10 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <Arduino_GFX_Library.h>
+#include <Arduino_DriveBus_Library.h>
 #include <QMI8658.h>
 #include <math.h>
+#include <memory>
 
 String dinoName = "Rex";
 String dinoVersion = "0.2.0";
@@ -39,6 +41,11 @@ static inline uint32_t randBetween(uint32_t a, uint32_t b) { return a + (uint32_
 #define QMI_SCL 10
 #define QMI_SDA 11
 
+/* ===================== TOUCH ===================== */
+static constexpr uint8_t TOUCH_I2C_ADDRESS = 0x15;
+static constexpr uint8_t TP_RST = 13;
+static constexpr uint8_t TP_INT = 14;
+
 /* ===================== COLORS (avoid GREEN/RED macro collisions) ===================== */
 static const uint16_t COL_BG     = 0x0000;
 static const uint16_t COL_HAPPY  = 0xFFFF; // white
@@ -59,6 +66,43 @@ Arduino_GFX *gfx = new Arduino_ST7789(
 /* ===================== IMU ===================== */
 QMI8658 imu;
 bool imuOK = false;
+
+/* ===================== TOUCH ===================== */
+std::shared_ptr<Arduino_IIC_DriveBus> IIC_Bus =
+  std::make_shared<Arduino_HWIIC>(QMI_SDA, QMI_SCL, &Wire);
+
+static void Arduino_IIC_Touch_Interrupt(void);
+std::unique_ptr<Arduino_IIC> CST816T(
+  new Arduino_CST816x(IIC_Bus, TOUCH_I2C_ADDRESS, TP_RST, TP_INT,
+                      Arduino_IIC_Touch_Interrupt)
+);
+static bool touchOK = false;
+
+static void Arduino_IIC_Touch_Interrupt(void) {
+  CST816T->IIC_Interrupt_Flag = true;
+}
+
+static void readTouchCoordinates() {
+  if (!touchOK || !CST816T->IIC_Interrupt_Flag) return;
+  CST816T->IIC_Interrupt_Flag = false;
+
+  int32_t fingers = CST816T->IIC_Read_Device_Value(
+    CST816T->Arduino_IIC_Touch::Value_Information::TOUCH_FINGER_NUMBER
+  );
+  if (fingers <= 0) return;
+
+  int32_t rawX = CST816T->IIC_Read_Device_Value(
+    CST816T->Arduino_IIC_Touch::Value_Information::TOUCH_COORDINATE_X
+  );
+  int32_t rawY = CST816T->IIC_Read_Device_Value(
+    CST816T->Arduino_IIC_Touch::Value_Information::TOUCH_COORDINATE_Y
+  );
+  if (rawX < 0 || rawY < 0) return;
+
+  int16_t touchX = constrain((int16_t)rawX, 0, LCD_WIDTH - 1);
+  int16_t touchY = constrain((int16_t)rawY, 0, LCD_HEIGHT - 1);
+  Serial.printf("Touch X:%d Y:%d\n", touchX, touchY);
+}
 
 /* ===================== BACKLIGHT PWM (ESP32 core v3-safe) ===================== */
 static bool blPWM = false;
@@ -429,6 +473,17 @@ void setup() {
     Serial.println("QMI8658 NOT FOUND");
   }
 
+  touchOK = CST816T->begin(400000);
+  if (touchOK) {
+    CST816T->IIC_Write_Device_State(
+      CST816T->Arduino_IIC_Touch::Device::TOUCH_DEVICE_INTERRUPT_MODE,
+      CST816T->Arduino_IIC_Touch::Device_Mode::TOUCH_DEVICE_INTERRUPT_PERIODIC
+    );
+    CST816T->IIC_Interrupt_Flag = false;
+  } else {
+    Serial.println("CST816T NOT FOUND");
+  }
+
   uint32_t now = millis();
   lastActive = now;
 
@@ -453,6 +508,7 @@ void setup() {
 /* ===================== LOOP ===================== */
 void loop() {
   uint32_t now = millis();
+  readTouchCoordinates();
 
   float ax=0, ay=0, az=0, dsum=0;
   bool looksMg = false;
