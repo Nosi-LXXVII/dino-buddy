@@ -7,11 +7,14 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <WiFi.h>
+#include <esp_now.h>
 #include <Arduino_GFX_Library.h>
 #include <Arduino_DriveBus_Library.h>
 #include <QMI8658.h>
 #include <math.h>
 #include <memory>
+#include <string.h>
 
 String dinoName = "Rex";
 String dinoVersion = "0.2.0";
@@ -426,6 +429,120 @@ static void forceRedraw() {
   prevShakeX = prevShakeY = 0;
 }
 
+/* ===================== ESP-NOW FRIEND DISCOVERY ===================== */
+static const uint32_t FRIEND_HELLO_INTERVAL_MS = 5000;
+static const uint32_t FRIEND_TIMEOUT_MS = 20000;
+static const uint8_t FRIEND_MESSAGE_HELLO = 1;
+static const uint8_t FRIEND_BROADCAST_ADDRESS[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+struct FriendMessage {
+  uint8_t type;
+  char name[32];
+};
+
+static bool friendDiscoveryReady = false;
+static bool friendFound = false;
+static char friendName[32] = {};
+static uint32_t friendLastSeenMs = 0;
+static uint32_t lastFriendHelloMs = 0;
+static portMUX_TYPE friendRxMux = portMUX_INITIALIZER_UNLOCKED;
+static FriendMessage pendingFriendMessage = {};
+static bool friendMessagePending = false;
+
+static void onFriendMessageReceived(const esp_now_recv_info_t *info,
+                                   const uint8_t *data, int dataLength) {
+  (void)info;
+  if (dataLength != sizeof(FriendMessage)) return;
+
+  FriendMessage message;
+  memcpy(&message, data, sizeof(message));
+  if (message.type != FRIEND_MESSAGE_HELLO ||
+      memchr(message.name, '\0', sizeof(message.name)) == NULL) return;
+
+  portENTER_CRITICAL(&friendRxMux);
+  pendingFriendMessage = message;
+  friendMessagePending = true;
+  portEXIT_CRITICAL(&friendRxMux);
+}
+
+static void startFriendDiscovery() {
+  if (!WiFi.mode(WIFI_STA)) {
+    Serial.println("ESP-NOW Wi-Fi mode setup failed");
+    return;
+  }
+
+  esp_err_t result = esp_now_init();
+  if (result != ESP_OK) {
+    Serial.printf("ESP-NOW init failed: %d\n", (int)result);
+    return;
+  }
+
+  result = esp_now_register_recv_cb(onFriendMessageReceived);
+  if (result != ESP_OK) {
+    Serial.printf("ESP-NOW receive callback setup failed: %d\n", (int)result);
+    return;
+  }
+
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, FRIEND_BROADCAST_ADDRESS, sizeof(FRIEND_BROADCAST_ADDRESS));
+  peer.channel = 0;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  result = esp_now_add_peer(&peer);
+  if (result != ESP_OK) {
+    Serial.printf("ESP-NOW broadcast peer setup failed: %d\n", (int)result);
+    return;
+  }
+
+  friendDiscoveryReady = true;
+  lastFriendHelloMs = millis() - FRIEND_HELLO_INTERVAL_MS;
+  Serial.println("ESP-NOW friend discovery ready");
+}
+
+static void processFriendDiscovery(uint32_t now) {
+  FriendMessage message;
+  bool hasMessage = false;
+
+  portENTER_CRITICAL(&friendRxMux);
+  if (friendMessagePending) {
+    message = pendingFriendMessage;
+    friendMessagePending = false;
+    hasMessage = true;
+  }
+  portEXIT_CRITICAL(&friendRxMux);
+
+  if (hasMessage && strcmp(message.name, dinoName.c_str()) != 0) {
+    bool sameFriend = friendFound && strcmp(friendName, message.name) == 0;
+    memcpy(friendName, message.name, sizeof(friendName));
+    friendName[sizeof(friendName) - 1] = '\0';
+    friendLastSeenMs = now;
+    if (!sameFriend) {
+      friendFound = true;
+      Serial.printf("Friend found: %s\n", friendName);
+    }
+  }
+
+  if (friendFound && now - friendLastSeenMs >= FRIEND_TIMEOUT_MS) {
+    Serial.printf("Friend missing: %s\n", friendName);
+    friendFound = false;
+  }
+
+  if (friendDiscoveryReady && now - lastFriendHelloMs >= FRIEND_HELLO_INTERVAL_MS) {
+    FriendMessage hello = {};
+    hello.type = FRIEND_MESSAGE_HELLO;
+    size_t nameLength = dinoName.length();
+    if (nameLength >= sizeof(hello.name)) nameLength = sizeof(hello.name) - 1;
+    memcpy(hello.name, dinoName.c_str(), nameLength);
+
+    lastFriendHelloMs = now;
+    esp_err_t result = esp_now_send(FRIEND_BROADCAST_ADDRESS,
+                                    (const uint8_t *)&hello, sizeof(hello));
+    if (result != ESP_OK) {
+      Serial.printf("ESP-NOW HELLO send failed: %d\n", (int)result);
+    }
+  }
+}
+
 /* ===================== SETUP ===================== */
 void setup() {
 
@@ -510,11 +627,15 @@ void setup() {
   beepHappy();
   Serial.print("Hello! I am ");
   Serial.println(dinoName);
+
+  startFriendDiscovery();
 }
 
 /* ===================== LOOP ===================== */
 void loop() {
   uint32_t now = millis();
+  processFriendDiscovery(now);
+
   if (readTouchCoordinates()) {
     lastActive = now;
     if (mood == MOOD_SLEEP) {

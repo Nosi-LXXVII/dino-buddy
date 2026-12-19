@@ -47,12 +47,10 @@ QMI8658
 - Angry eyes
 - Sleep mode
 - Shake-to-dizzy mode
+- ESP-NOW friend discovery (5-second HELLO broadcasts, 20-second missing timeout)
 
 ## Planned Features
 
-- Dino identity
-- Touch interaction
-- ESP-NOW friend discovery
 - Friendship system
 
 ## Touch Controller
