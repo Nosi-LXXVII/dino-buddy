@@ -82,14 +82,19 @@ static void Arduino_IIC_Touch_Interrupt(void) {
   CST816T->IIC_Interrupt_Flag = true;
 }
 
-static void readTouchCoordinates() {
-  if (!touchOK || !CST816T->IIC_Interrupt_Flag) return;
+static bool readTouchCoordinates() {
+  static bool touchHeld = false;
+  if (!touchOK || !CST816T->IIC_Interrupt_Flag) return false;
   CST816T->IIC_Interrupt_Flag = false;
 
   int32_t fingers = CST816T->IIC_Read_Device_Value(
     CST816T->Arduino_IIC_Touch::Value_Information::TOUCH_FINGER_NUMBER
   );
-  if (fingers <= 0) return;
+  if (fingers <= 0) {
+    touchHeld = false;
+    return false;
+  }
+  if (touchHeld) return false;
 
   int32_t rawX = CST816T->IIC_Read_Device_Value(
     CST816T->Arduino_IIC_Touch::Value_Information::TOUCH_COORDINATE_X
@@ -97,11 +102,13 @@ static void readTouchCoordinates() {
   int32_t rawY = CST816T->IIC_Read_Device_Value(
     CST816T->Arduino_IIC_Touch::Value_Information::TOUCH_COORDINATE_Y
   );
-  if (rawX < 0 || rawY < 0) return;
+  if (rawX < 0 || rawY < 0) return false;
 
   int16_t touchX = constrain((int16_t)rawX, 0, LCD_WIDTH - 1);
   int16_t touchY = constrain((int16_t)rawY, 0, LCD_HEIGHT - 1);
-  Serial.printf("Touch X:%d Y:%d\n", touchX, touchY);
+  touchHeld = true;
+  Serial.printf("Tap X:%d Y:%d\n", touchX, touchY);
+  return true;
 }
 
 /* ===================== BACKLIGHT PWM (ESP32 core v3-safe) ===================== */
@@ -508,7 +515,19 @@ void setup() {
 /* ===================== LOOP ===================== */
 void loop() {
   uint32_t now = millis();
-  readTouchCoordinates();
+  if (readTouchCoordinates()) {
+    lastActive = now;
+    if (mood == MOOD_SLEEP) {
+      mood = MOOD_HAPPY;
+      setBacklight(255);
+      forceRedraw();
+      blinkState = OPEN;
+      phaseStart = now;
+      scheduleNextBlink(now);
+      pickNewLook();
+    }
+    beepHappy();
+  }
 
   float ax=0, ay=0, az=0, dsum=0;
   bool looksMg = false;
