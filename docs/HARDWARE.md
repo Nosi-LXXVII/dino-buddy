@@ -55,7 +55,8 @@ QMI8658
 - Sleep mode
 - Shake-to-dizzy mode
 - ESP-NOW friend discovery (5-second HELLO broadcasts, 20-second missing timeout)
-- DinoMail Stage 1 (versioned HELLO/EMOJI/ACK packets; numeric codes 1-6)
+- DinoMail (versioned HELLO/EMOJI/ACK packets; numeric codes 1-6)
+- Touchscreen DinoMail menu (hold for 800 ms, tap a message, or tap outside to close)
 
 ## DinoMail Stage 1 Test
 
@@ -67,8 +68,16 @@ resumes after both boards run the updated sketch.
 
 Open each board's Serial Monitor at 115200 baud with a newline line ending. Wait
 for `Friend found: <name>`, then enter `emoji 1` through `emoji 6` on either
-board. The sender should report an ACK and the receiver should log the numeric
-code. Stage 1 does not display or play anything for received emoji messages.
+board. The sender should report an ACK, and the receiving board reacts to the
+message code.
+
+## Touchscreen DinoMail Menu
+
+Press and hold the screen for 800 ms to open the six-message grid. Tap an icon
+to send that numeric message to the discovered friend; a brief status is shown
+before the eyes return. Tap outside the grid to close it. The menu closes after
+10 seconds without interaction. Dizzy, reunion, and received-message reactions
+take priority over the menu.
 
 ## Planned Features
 

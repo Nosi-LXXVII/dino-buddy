@@ -85,24 +85,35 @@ std::unique_ptr<Arduino_IIC> CST816T(
                       Arduino_IIC_Touch_Interrupt)
 );
 static bool touchOK = false;
+static const uint32_t TOUCH_POLL_INTERVAL_MS = 20;
+static bool touchGestureDown = false;
+static bool touchGestureConsumed = false;
+static bool touchGestureStartedInMenu = false;
+static uint32_t touchGestureStartedAt = 0;
+static uint32_t lastTouchPollMs = 0;
+static int16_t touchGestureX = 0;
+static int16_t touchGestureY = 0;
 
 static void Arduino_IIC_Touch_Interrupt(void) {
   CST816T->IIC_Interrupt_Flag = true;
 }
 
-static bool readTouchCoordinates() {
-  static bool touchHeld = false;
-  if (!touchOK || !CST816T->IIC_Interrupt_Flag) return false;
+static bool readTouchSample(uint32_t now, bool &isPressed,
+                            int16_t &touchX, int16_t &touchY) {
+  if (!touchOK ||
+      (!CST816T->IIC_Interrupt_Flag && now - lastTouchPollMs < TOUCH_POLL_INTERVAL_MS)) {
+    return false;
+  }
+
   CST816T->IIC_Interrupt_Flag = false;
+  lastTouchPollMs = now;
 
   int32_t fingers = CST816T->IIC_Read_Device_Value(
     CST816T->Arduino_IIC_Touch::Value_Information::TOUCH_FINGER_NUMBER
   );
-  if (fingers <= 0) {
-    touchHeld = false;
-    return false;
-  }
-  if (touchHeld) return false;
+  if (fingers < 0) return false;
+  isPressed = fingers > 0;
+  if (!isPressed) return true;
 
   int32_t rawX = CST816T->IIC_Read_Device_Value(
     CST816T->Arduino_IIC_Touch::Value_Information::TOUCH_COORDINATE_X
@@ -112,10 +123,8 @@ static bool readTouchCoordinates() {
   );
   if (rawX < 0 || rawY < 0) return false;
 
-  int16_t touchX = constrain((int16_t)rawX, 0, LCD_WIDTH - 1);
-  int16_t touchY = constrain((int16_t)rawY, 0, LCD_HEIGHT - 1);
-  touchHeld = true;
-  Serial.printf("Tap X:%d Y:%d\n", touchX, touchY);
+  touchX = constrain((int16_t)rawX, 0, LCD_WIDTH - 1);
+  touchY = constrain((int16_t)rawY, 0, LCD_HEIGHT - 1);
   return true;
 }
 
@@ -524,6 +533,11 @@ static int dinoMailReactionEyeHeight = EYE_SIZE;
 static bool dinoMailReactionSoundActive = false;
 static uint8_t dinoMailReactionSoundStep = 0;
 static uint32_t dinoMailReactionSoundNextAt = 0;
+static bool dinoMailMenuOpen = false;
+static bool dinoMailMenuDrawn = false;
+static bool dinoMailMenuConfirming = false;
+static uint32_t dinoMailMenuLastActivityMs = 0;
+static uint32_t dinoMailMenuConfirmUntil = 0;
 
 static uint32_t nextDinoMailSequence() {
   dinoMailSequence++;
@@ -756,10 +770,10 @@ static void expireDinoMailPendingAcks(uint32_t now) {
   }
 }
 
-static void sendTestDinoMailEmoji(uint8_t emojiCode, uint32_t now) {
+static bool sendTestDinoMailEmoji(uint8_t emojiCode, uint32_t now) {
   if (!friendFound || !friendMacValid) {
     Serial.println("DinoMail test unavailable: friend not found");
-    return;
+    return false;
   }
 
   int pendingIndex = -1;
@@ -771,11 +785,11 @@ static void sendTestDinoMailEmoji(uint8_t emojiCode, uint32_t now) {
   }
   if (pendingIndex < 0) {
     Serial.println("DinoMail test unavailable: waiting for ACKs");
-    return;
+    return false;
   }
 
   uint32_t sequence = nextDinoMailSequence();
-  if (!sendDinoMailPacket(friendMac, DINOMAIL_TYPE_EMOJI, emojiCode, sequence)) return;
+  if (!sendDinoMailPacket(friendMac, DINOMAIL_TYPE_EMOJI, emojiCode, sequence)) return false;
 
   DinoMailPendingAck &pending = dinoMailPendingAcks[pendingIndex];
   pending.active = true;
@@ -785,6 +799,7 @@ static void sendTestDinoMailEmoji(uint8_t emojiCode, uint32_t now) {
   pending.emojiCode = emojiCode;
   Serial.printf("DinoMail test sent code %u to %s (seq %lu)\n",
                 (unsigned)emojiCode, friendName, (unsigned long)sequence);
+  return true;
 }
 
 static void processDinoMailSerialCommands(uint32_t now) {
@@ -1295,26 +1310,239 @@ void setup() {
   startFriendDiscovery();
 }
 
+static const int16_t DINOMAIL_TILE_X[3] = {4, 82, 160};
+static const int16_t DINOMAIL_TILE_Y[2] = {36, 132};
+static const int16_t DINOMAIL_TILE_W = 76;
+static const int16_t DINOMAIL_TILE_H = 88;
+static const uint16_t DINOMAIL_ICON_COLORS[6] = {
+  0xF81F, 0xFFE0, 0xFD20, 0x07FF, 0xF800, 0x07E0
+};
+
+static bool dinoMailMenuHasPriorityConflict() {
+  return mood == MOOD_DIZZY || friendExcitementActive ||
+         dinoMailReactionCode != 0;
+}
+
+static void drawDinoMailIcon(uint8_t code, int16_t cx, int16_t cy,
+                             uint16_t color) {
+  switch (code) {
+    case 1:
+      gfx->fillCircle(cx - 8, cy - 5, 9, color);
+      gfx->fillCircle(cx + 8, cy - 5, 9, color);
+      gfx->fillTriangle(cx - 17, cy, cx + 17, cy, cx, cy + 19, color);
+      break;
+    case 2:
+      gfx->drawCircle(cx, cy, 17, color);
+      gfx->fillCircle(cx - 7, cy - 4, 2, color);
+      gfx->fillCircle(cx + 7, cy - 4, 2, color);
+      gfx->drawLine(cx - 10, cy + 5, cx - 5, cy + 9, color);
+      gfx->drawLine(cx - 5, cy + 9, cx, cy + 5, color);
+      gfx->drawLine(cx, cy + 5, cx + 5, cy + 9, color);
+      gfx->drawLine(cx + 5, cy + 9, cx + 10, cy + 5, color);
+      break;
+    case 3:
+      gfx->drawCircle(cx, cy, 17, color);
+      gfx->fillCircle(cx - 6, cy - 5, 3, color);
+      gfx->fillCircle(cx + 6, cy - 5, 3, color);
+      gfx->drawCircle(cx, cy + 7, 4, color);
+      break;
+    case 4:
+      gfx->fillCircle(cx - 2, cy, 17, color);
+      gfx->fillCircle(cx + 8, cy - 6, 16, COL_BG);
+      gfx->drawLine(cx + 11, cy - 15, cx + 20, cy - 15, color);
+      gfx->drawLine(cx + 20, cy - 15, cx + 11, cy - 6, color);
+      gfx->drawLine(cx + 11, cy - 6, cx + 20, cy - 6, color);
+      gfx->drawLine(cx + 16, cy + 1, cx + 23, cy + 1, color);
+      gfx->drawLine(cx + 23, cy + 1, cx + 16, cy + 8, color);
+      gfx->drawLine(cx + 16, cy + 8, cx + 23, cy + 8, color);
+      break;
+    case 5:
+      gfx->fillTriangle(cx, cy - 18, cx - 5, cy - 7, cx + 5, cy - 7, color);
+      gfx->fillTriangle(cx + 17, cy - 8, cx + 7, cy - 4, cx + 12, cy + 4, color);
+      gfx->fillTriangle(cx - 17, cy + 6, cx - 7, cy + 1, cx - 12, cy - 5, color);
+      gfx->fillCircle(cx - 8, cy + 11, 3, color);
+      gfx->fillCircle(cx + 9, cy + 9, 3, color);
+      gfx->fillCircle(cx + 1, cy - 2, 3, DINOMAIL_ICON_COLORS[1]);
+      break;
+    case 6:
+      gfx->fillRoundRect(cx - 17, cy - 12, 34, 28, 8, color);
+      gfx->fillTriangle(cx - 12, cy - 12, cx - 6, cy - 23, cx, cy - 12, color);
+      gfx->fillTriangle(cx + 1, cy - 12, cx + 8, cy - 23, cx + 13, cy - 12, color);
+      gfx->fillCircle(cx - 7, cy - 3, 2, COL_BG);
+      gfx->fillCircle(cx + 7, cy - 3, 2, COL_BG);
+      gfx->drawLine(cx - 7, cy + 8, cx + 7, cy + 8, COL_BG);
+      break;
+  }
+}
+
+static void drawDinoMailMenu() {
+  clearEyeRegion(curX, curY);
+  clearEyeRegion(curX + shakeX, curY + shakeY);
+  gfx->fillRect(0, 0, LCD_WIDTH, 30, COL_BG);
+  gfx->setTextColor(COL_TEXT);
+  gfx->setTextSize(2);
+  gfx->setCursor(55, 10);
+  gfx->print("DinoMail");
+
+  static const char *labels[6] = {
+    "LOVE", "GIGGLE", "BOO", "SLEEPY", "PARTY", "ROAR"
+  };
+  for (uint8_t code = 1; code <= DINOMAIL_EMOJI_COUNT; code++) {
+    uint8_t index = code - 1;
+    int16_t x = DINOMAIL_TILE_X[index % 3];
+    int16_t y = DINOMAIL_TILE_Y[index / 3];
+    gfx->fillRoundRect(x, y, DINOMAIL_TILE_W, DINOMAIL_TILE_H, 8, COL_BG);
+    gfx->drawRoundRect(x, y, DINOMAIL_TILE_W, DINOMAIL_TILE_H, 8,
+                       DINOMAIL_ICON_COLORS[index]);
+    drawDinoMailIcon(code, x + DINOMAIL_TILE_W / 2, y + 31,
+                     DINOMAIL_ICON_COLORS[index]);
+    gfx->setTextColor(COL_TEXT);
+    gfx->setTextSize(1);
+    int16_t labelX = x + (DINOMAIL_TILE_W - (int16_t)strlen(labels[index]) * 6) / 2;
+    gfx->setCursor(labelX, y + 66);
+    gfx->print(labels[index]);
+  }
+
+  gfx->fillRect(0, 228, LCD_WIDTH, 52, COL_BG);
+  gfx->setTextColor(COL_HAPPY);
+  gfx->setTextSize(1);
+  gfx->setCursor(21, 244);
+  gfx->print("Tap a dino message");
+}
+
+static void clearDinoMailMenu() {
+  for (uint8_t row = 0; row < 2; row++) {
+    for (uint8_t col = 0; col < 3; col++) {
+      gfx->fillRect(DINOMAIL_TILE_X[col], DINOMAIL_TILE_Y[row],
+                    DINOMAIL_TILE_W, DINOMAIL_TILE_H, COL_BG);
+    }
+  }
+  gfx->fillRect(0, 0, LCD_WIDTH, 30, COL_BG);
+  gfx->fillRect(0, 228, LCD_WIDTH, 52, COL_BG);
+  clearEyeRegion(curX, curY);
+  clearEyeRegion(curX + shakeX, curY + shakeY);
+}
+
+static void closeDinoMailMenu() {
+  if (!dinoMailMenuOpen) return;
+  dinoMailMenuOpen = false;
+  dinoMailMenuConfirming = false;
+  if (dinoMailMenuDrawn) clearDinoMailMenu();
+  dinoMailMenuDrawn = false;
+  forceRedraw();
+}
+
+static void showDinoMailMenuConfirmation(bool sent, uint32_t now) {
+  gfx->fillRect(0, 228, LCD_WIDTH, 52, COL_BG);
+  gfx->setTextColor(sent ? COL_HAPPY : DINOMAIL_ICON_COLORS[0]);
+  gfx->setTextSize(2);
+  gfx->setCursor(sent ? 83 : 53, 242);
+  gfx->print(sent ? "SENT!" : "NOT SENT");
+  dinoMailMenuConfirming = true;
+  dinoMailMenuConfirmUntil = now + 900;
+}
+
+static void handleDinoMailMenuTap(int16_t x, int16_t y, uint32_t now) {
+  dinoMailMenuLastActivityMs = now;
+  if (x < DINOMAIL_TILE_X[0] || x >= DINOMAIL_TILE_X[2] + DINOMAIL_TILE_W ||
+      y < DINOMAIL_TILE_Y[0] || y >= DINOMAIL_TILE_Y[1] + DINOMAIL_TILE_H) {
+    closeDinoMailMenu();
+    return;
+  }
+
+  int8_t col = -1;
+  int8_t row = -1;
+  for (uint8_t i = 0; i < 3; i++) {
+    if (x >= DINOMAIL_TILE_X[i] && x < DINOMAIL_TILE_X[i] + DINOMAIL_TILE_W) {
+      col = (int8_t)i;
+      break;
+    }
+  }
+  for (uint8_t i = 0; i < 2; i++) {
+    if (y >= DINOMAIL_TILE_Y[i] && y < DINOMAIL_TILE_Y[i] + DINOMAIL_TILE_H) {
+      row = (int8_t)i;
+      break;
+    }
+  }
+  if (col < 0 || row < 0) {
+    closeDinoMailMenu();
+    return;
+  }
+
+  uint8_t code = (uint8_t)(row * 3 + col + 1);
+  bool sent = sendTestDinoMailEmoji(code, now);
+  showDinoMailMenuConfirmation(sent, now);
+}
+
+static void processDinoMailTouch(uint32_t now) {
+  bool pressed = false;
+  int16_t x = 0;
+  int16_t y = 0;
+  if (!readTouchSample(now, pressed, x, y)) return;
+
+  if (pressed) {
+    if (!touchGestureDown) {
+      touchGestureDown = true;
+      touchGestureStartedAt = now;
+      touchGestureX = x;
+      touchGestureY = y;
+      touchGestureConsumed = false;
+      touchGestureStartedInMenu = dinoMailMenuOpen;
+      if (dinoMailMenuOpen) dinoMailMenuLastActivityMs = now;
+    } else {
+      touchGestureX = x;
+      touchGestureY = y;
+    }
+
+    if (!touchGestureConsumed &&
+        now - touchGestureStartedAt >= 800) {
+      touchGestureConsumed = true;
+      if (!touchGestureStartedInMenu && !dinoMailMenuOpen &&
+          !dinoMailMenuHasPriorityConflict()) {
+        dinoMailMenuOpen = true;
+        dinoMailMenuLastActivityMs = now;
+        lastActive = now;
+        if (mood == MOOD_SLEEP) {
+          mood = MOOD_HAPPY;
+          setBacklight(255);
+          forceRedraw();
+        }
+      }
+    }
+    return;
+  }
+
+  if (!touchGestureDown) return;
+  touchGestureDown = false;
+  if (touchGestureConsumed) return;
+
+  if (dinoMailMenuOpen) {
+    if (touchGestureStartedInMenu) {
+      handleDinoMailMenuTap(touchGestureX, touchGestureY, now);
+    }
+    return;
+  }
+
+  lastActive = now;
+  if (mood == MOOD_SLEEP) {
+    mood = MOOD_HAPPY;
+    setBacklight(255);
+    forceRedraw();
+    blinkState = OPEN;
+    phaseStart = now;
+    scheduleNextBlink(now);
+    pickNewLook();
+  }
+  beepHappy();
+}
+
 /* ===================== LOOP ===================== */
 void loop() {
   uint32_t now = millis();
   processFriendDiscovery(now);
   expireDinoMailPendingAcks(now);
   processDinoMailSerialCommands(now);
-
-  if (readTouchCoordinates()) {
-    lastActive = now;
-    if (mood == MOOD_SLEEP) {
-      mood = MOOD_HAPPY;
-      setBacklight(255);
-      forceRedraw();
-      blinkState = OPEN;
-      phaseStart = now;
-      scheduleNextBlink(now);
-      pickNewLook();
-    }
-    beepHappy();
-  }
+  processDinoMailTouch(now);
 
   float ax=0, ay=0, az=0, dsum=0;
   bool looksMg = false;
@@ -1468,6 +1696,16 @@ void loop() {
     forceRedraw();
   }
 
+  if (dinoMailMenuOpen && dinoMailMenuHasPriorityConflict()) {
+    closeDinoMailMenu();
+  }
+  if (dinoMailMenuOpen &&
+      ((dinoMailMenuConfirming &&
+        (int32_t)(excitementNow - dinoMailMenuConfirmUntil) >= 0) ||
+       excitementNow - dinoMailMenuLastActivityMs >= 10000)) {
+    closeDinoMailMenu();
+  }
+
   /* ===================== RENDER ===================== */
   if (mood == MOOD_DIZZY) {
     static int prevWobX = 0, prevWobY = 0;
@@ -1532,6 +1770,14 @@ void loop() {
 
   if (dinoMailReactionCode != 0 && !dinoMailReactionPaused) {
     drawDinoMailReactionFrame(excitementNow - dinoMailReactionStarted);
+    return;
+  }
+
+  if (dinoMailMenuOpen) {
+    if (!dinoMailMenuDrawn) {
+      drawDinoMailMenu();
+      dinoMailMenuDrawn = true;
+    }
     return;
   }
 
