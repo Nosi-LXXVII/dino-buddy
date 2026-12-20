@@ -268,21 +268,27 @@ static void drawHappyRectEyes(int eyeH, int offX, int offY, uint16_t color) {
 static void drawFriendSparkle(int cx, int cy, uint16_t color) {
   int width = gfx->width();
   int height = gfx->height();
-  if (cx < 2 || cy < 2 || cx >= width - 2 || cy >= height - 2) return;
+  if (cx < 4 || cy < 4 || cx >= width - 4 || cy >= height - 4) return;
 
-  gfx->drawLine(cx - 2, cy, cx + 2, cy, color);
-  gfx->drawLine(cx, cy - 2, cx, cy + 2, color);
+  gfx->drawLine(cx - 4, cy, cx + 4, cy, color);
+  gfx->drawLine(cx, cy - 4, cx, cy + 4, color);
+  gfx->drawLine(cx - 2, cy - 2, cx + 2, cy + 2, color);
+  gfx->drawLine(cx - 2, cy + 2, cx + 2, cy - 2, color);
 }
 
-static void drawFriendSparkles(int offX, int offY) {
+static void drawFriendSparkles(int offX, int offY, int eyeH,
+                               uint8_t phase, uint16_t color) {
   int pairW = EYE_SIZE * 2 + EYE_GAP;
   int baseX = (gfx->width() - pairW) / 2 + offX;
-  int baseY = (gfx->height() - EYE_SIZE) / 2 + offY;
+  int eyeTop = (gfx->height() - EYE_SIZE) / 2 + offY + EYE_SIZE - eyeH;
 
-  drawFriendSparkle(baseX + 12, baseY - 5, COL_HAPPY);
-  drawFriendSparkle(baseX - 5, baseY + EYE_SIZE / 3, COL_HAPPY);
-  drawFriendSparkle(baseX + pairW - 12, baseY - 5, COL_HAPPY);
-  drawFriendSparkle(baseX + pairW + 5, baseY + EYE_SIZE / 3, COL_HAPPY);
+  if (phase == 0) {
+    drawFriendSparkle(baseX + 12, eyeTop - 5, color);
+    drawFriendSparkle(baseX + pairW - 12, eyeTop - 5, color);
+  } else {
+    drawFriendSparkle(baseX - 5, eyeTop + eyeH / 3, color);
+    drawFriendSparkle(baseX + pairW + 5, eyeTop + eyeH / 3, color);
+  }
 }
 
 static void drawAngryRectEyes(int eyeH, int offX, int offY, uint16_t color) {
@@ -475,10 +481,13 @@ static uint32_t lastFriendHelloMs = 0;
 static uint32_t friendExcitementUntil = 0;
 static uint32_t friendExcitementStarted = 0;
 static uint32_t friendExcitementPauseStarted = 0;
+static int friendExcitementEyeX = 0;
 static int friendExcitementEyeY = 0;
-static bool friendGreetingSecondNotePending = false;
-static uint32_t friendGreetingSecondNoteAt = 0;
-static uint32_t friendGreetingStarted = 0;
+static int friendExcitementEyeHeight = EYE_SIZE;
+static uint8_t friendExcitementSparklePhase = 0;
+static bool friendGreetingActive = false;
+static uint8_t friendGreetingNextNote = 0;
+static uint32_t friendGreetingNextNoteAt = 0;
 static portMUX_TYPE friendRxMux = portMUX_INITIALIZER_UNLOCKED;
 static FriendMessage pendingFriendMessage = {};
 static bool friendMessagePending = false;
@@ -578,8 +587,15 @@ static void processFriendDiscovery(uint32_t now) {
   }
 }
 
+static void clearFriendExcitementFrame() {
+  drawFriendSparkles(friendExcitementEyeX, friendExcitementEyeY,
+                     friendExcitementEyeHeight, friendExcitementSparklePhase, COL_BG);
+  drawHappyRectEyes(friendExcitementEyeHeight, friendExcitementEyeX,
+                    friendExcitementEyeY, COL_BG);
+}
+
 static void startFriendExcitement(uint32_t now) {
-  if (friendExcitementDrawn) clearEyeRegion(curX, friendExcitementEyeY);
+  if (friendExcitementDrawn) clearFriendExcitementFrame();
   friendExcitementPending = false;
   friendExcitementActive = true;
   friendExcitementPaused = false;
@@ -589,22 +605,36 @@ static void startFriendExcitement(uint32_t now) {
 }
 
 static void startFriendGreeting(uint32_t now) {
-  friendGreetingStarted = now;
-  friendGreetingSecondNoteAt = now + 100;
-  friendGreetingSecondNotePending = true;
-  tone(BUZZER_PIN, 1100, 70);
+  friendGreetingActive = true;
+  friendGreetingNextNote = 0;
+  friendGreetingNextNoteAt = now;
 }
 
 static void updateFriendGreeting(uint32_t now) {
-  if (!friendGreetingSecondNotePending ||
-      (int32_t)(now - friendGreetingSecondNoteAt) < 0) return;
+  if (!friendGreetingActive ||
+      (int32_t)(now - friendGreetingNextNoteAt) < 0) return;
 
-  friendGreetingSecondNotePending = false;
-  if (now - friendGreetingStarted <= 250) tone(BUZZER_PIN, 1450, 100);
+  if (now - friendGreetingNextNoteAt > 100) {
+    friendGreetingActive = false;
+    return;
+  }
+
+  uint8_t note = friendGreetingNextNote;
+  tone(BUZZER_PIN, DINO_GREETING_NOTES_HZ[note],
+       DINO_GREETING_NOTE_DURATIONS_MS[note]);
+  friendGreetingNextNote++;
+  if (friendGreetingNextNote >= DINO_GREETING_NOTE_COUNT) {
+    friendGreetingActive = false;
+  } else {
+    friendGreetingNextNoteAt = now + DINO_GREETING_NOTE_DURATIONS_MS[note] +
+                               DINO_GREETING_NOTE_GAP_MS;
+  }
 }
 
 static int friendBounceOffset(uint32_t elapsedMs) {
-  const uint32_t BOUNCE_MS = 300;
+  if (DINO_REUNION_SQUASH_PIXELS > 0) return 0;
+
+  const uint32_t BOUNCE_MS = DINO_REUNION_BOUNCE_SEGMENT_MS;
   if (elapsedMs >= BOUNCE_MS * 2) return 0;
 
   uint32_t phase = elapsedMs % BOUNCE_MS;
@@ -614,6 +644,25 @@ static int friendBounceOffset(uint32_t elapsedMs) {
   }
   return -(int)((DINO_FRIEND_EXCITEMENT_BOUNCE_PIXELS *
                  (BOUNCE_MS - phase)) / halfBounce);
+}
+
+static int friendReunionEyeHeight(uint32_t elapsedMs) {
+  if (DINO_REUNION_SQUASH_PIXELS <= 0) return EYE_SIZE;
+
+  const uint32_t cycleMs = DINO_REUNION_SQUASH_CYCLE_MS;
+  const uint32_t halfCycleMs = cycleMs / 2;
+  uint32_t phase = elapsedMs % cycleMs;
+  uint32_t squashPhase = phase < halfCycleMs ? phase : cycleMs - phase;
+  int squash = (int)((DINO_REUNION_SQUASH_PIXELS * squashPhase) / halfCycleMs);
+  return EYE_SIZE - squash;
+}
+
+static int friendReunionGlanceOffset(uint32_t elapsedMs) {
+  if (elapsedMs < DINO_REUNION_GLANCE_START_MS ||
+      elapsedMs >= DINO_REUNION_GLANCE_START_MS + DINO_REUNION_GLANCE_DURATION_MS) {
+    return 0;
+  }
+  return DINO_REUNION_GLANCE_PIXELS;
 }
 
 /* ===================== SETUP ===================== */
@@ -764,7 +813,7 @@ void loop() {
     dizzyUntil = now + DIZZY_DURATION_MS;
     if (mood != MOOD_DIZZY) {
       if (friendExcitementDrawn) {
-        clearEyeRegion(curX, friendExcitementEyeY);
+        clearFriendExcitementFrame();
         friendExcitementDrawn = false;
       }
       mood = MOOD_DIZZY;
@@ -868,7 +917,7 @@ void loop() {
 
   if (friendExcitementActive && !friendExcitementPaused &&
       (int32_t)(excitementNow - friendExcitementUntil) >= 0) {
-    if (friendExcitementDrawn) clearEyeRegion(curX, friendExcitementEyeY);
+    if (friendExcitementDrawn) clearFriendExcitementFrame();
     friendExcitementActive = false;
     friendExcitementDrawn = false;
     forceRedraw();
@@ -895,18 +944,42 @@ void loop() {
   }
 
   if (friendExcitementActive) {
-    int eyeY = curY + friendBounceOffset(excitementNow - friendExcitementStarted);
+    uint32_t elapsedMs = excitementNow - friendExcitementStarted;
+    int pairW = EYE_SIZE * 2 + EYE_GAP;
+    int centeredX = (gfx->width() - pairW) / 2;
+    int minEyeX = 10 - centeredX;
+    int maxEyeX = gfx->width() - 10 - pairW - centeredX;
+    int eyeX = clampi(curX + friendReunionGlanceOffset(elapsedMs), minEyeX, maxEyeX);
+    int eyeY = curY + friendBounceOffset(elapsedMs);
+    int eyeHeight = friendReunionEyeHeight(elapsedMs);
+    uint8_t sparklePhase =
+      (uint8_t)((elapsedMs / DINO_REUNION_SPARKLE_INTERVAL_MS) % 2U);
+
     if (!friendExcitementDrawn) {
       clearEyeRegion(curX, curY);
       friendExcitementDrawn = true;
+      friendExcitementEyeX = eyeX;
       friendExcitementEyeY = eyeY;
-      drawHappyRectEyes(EYE_SIZE, curX, eyeY, COL_HAPPY);
-      drawFriendSparkles(curX, eyeY);
-    } else if (eyeY != friendExcitementEyeY) {
-      clearEyeRegion(curX, friendExcitementEyeY);
+      friendExcitementEyeHeight = eyeHeight;
+      friendExcitementSparklePhase = sparklePhase;
+      drawHappyRectEyes(eyeHeight, eyeX, eyeY, COL_HAPPY);
+      drawFriendSparkles(eyeX, eyeY, eyeHeight, sparklePhase, COL_HAPPY);
+    } else if (eyeX != friendExcitementEyeX || eyeY != friendExcitementEyeY ||
+               eyeHeight != friendExcitementEyeHeight) {
+      clearFriendExcitementFrame();
+      friendExcitementEyeX = eyeX;
       friendExcitementEyeY = eyeY;
-      drawHappyRectEyes(EYE_SIZE, curX, eyeY, COL_HAPPY);
-      drawFriendSparkles(curX, eyeY);
+      friendExcitementEyeHeight = eyeHeight;
+      friendExcitementSparklePhase = sparklePhase;
+      drawHappyRectEyes(eyeHeight, eyeX, eyeY, COL_HAPPY);
+      drawFriendSparkles(eyeX, eyeY, eyeHeight, sparklePhase, COL_HAPPY);
+    } else if (sparklePhase != friendExcitementSparklePhase) {
+      drawFriendSparkles(friendExcitementEyeX, friendExcitementEyeY,
+                         friendExcitementEyeHeight,
+                         friendExcitementSparklePhase, COL_BG);
+      friendExcitementSparklePhase = sparklePhase;
+      drawFriendSparkles(friendExcitementEyeX, friendExcitementEyeY,
+                         friendExcitementEyeHeight, sparklePhase, COL_HAPPY);
     }
     setBacklight(255);
     return;

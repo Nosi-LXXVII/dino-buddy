@@ -39,7 +39,9 @@ Baud:
 ## Dino Profile
 
 Edit `DINO_PROFILE` in `firmware/DinoConfig.h` to select `DINO_PROFILE_REX` or
-`DINO_PROFILE_SPIKE`. Rex uses soft blue eyes; Spike uses soft green eyes.
+`DINO_PROFILE_SPIKE`. Rex uses soft blue eyes and quick reunion bounces with a
+side glance; Spike uses soft green eyes and a larger squash-and-stretch reunion.
+Their greeting notes and sparkle timing also follow the selected profile.
 
 ## Libraries
 
