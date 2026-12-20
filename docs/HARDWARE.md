@@ -36,6 +36,11 @@ COM12
 Baud:
 115200
 
+## Dino Profile
+
+Edit `DINO_PROFILE` in `firmware/DinoConfig.h` to select `DINO_PROFILE_REX` or
+`DINO_PROFILE_SPIKE`. Rex uses soft blue eyes; Spike uses soft green eyes.
+
 ## Libraries
 
 Arduino_GFX

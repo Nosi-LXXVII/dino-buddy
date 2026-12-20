@@ -6,6 +6,7 @@
 // - Smooth blink easing, minimal redraw (no flicker), backlight breath in sleep
 
 #include <Arduino.h>
+#include "DinoConfig.h"
 #include <Wire.h>
 #include <WiFi.h>
 #include <esp_now.h>
@@ -16,7 +17,7 @@
 #include <memory>
 #include <string.h>
 
-String dinoName = "Rex";
+String dinoName = DINO_NAME;
 String dinoVersion = "0.2.0";
 
 /* ===================== HELPERS ===================== */
@@ -51,7 +52,8 @@ static constexpr uint8_t TP_INT = 14;
 
 /* ===================== COLORS (avoid GREEN/RED macro collisions) ===================== */
 static const uint16_t COL_BG     = 0x0000;
-static const uint16_t COL_HAPPY  = 0xFFFF; // white
+static const uint16_t COL_HAPPY  = DINO_EYE_COLOR;
+static const uint16_t COL_TEXT   = 0xFFFF;
 static const uint16_t COL_ANGRY  = 0xF800; // red
 static const uint16_t COL_RING   = 0xFFFF; // optional ring
 static const uint16_t COL_SPIRAL = 0x07E0; // spiral green
@@ -442,9 +444,17 @@ struct FriendMessage {
 
 static bool friendDiscoveryReady = false;
 static bool friendFound = false;
+static bool friendReunionPending = false;
+static bool friendExcitementPending = false;
+static bool friendExcitementActive = false;
+static bool friendExcitementPaused = false;
+static bool friendExcitementDrawn = false;
 static char friendName[32] = {};
 static uint32_t friendLastSeenMs = 0;
 static uint32_t lastFriendHelloMs = 0;
+static uint32_t friendExcitementUntil = 0;
+static uint32_t friendExcitementPauseStarted = 0;
+static int friendExcitementEyeY = 0;
 static portMUX_TYPE friendRxMux = portMUX_INITIALIZER_UNLOCKED;
 static FriendMessage pendingFriendMessage = {};
 static bool friendMessagePending = false;
@@ -518,6 +528,7 @@ static void processFriendDiscovery(uint32_t now) {
     friendLastSeenMs = now;
     if (!sameFriend) {
       friendFound = true;
+      friendReunionPending = true;
       Serial.printf("Friend found: %s\n", friendName);
     }
   }
@@ -541,6 +552,15 @@ static void processFriendDiscovery(uint32_t now) {
       Serial.printf("ESP-NOW HELLO send failed: %d\n", (int)result);
     }
   }
+}
+
+static void startFriendExcitement(uint32_t now) {
+  if (friendExcitementDrawn) clearEyeRegion(curX, friendExcitementEyeY);
+  friendExcitementPending = false;
+  friendExcitementActive = true;
+  friendExcitementPaused = false;
+  friendExcitementDrawn = false;
+  friendExcitementUntil = now + DINO_FRIEND_EXCITEMENT_DURATION_MS;
 }
 
 /* ===================== SETUP ===================== */
@@ -567,7 +587,7 @@ void setup() {
 
   gfx->fillScreen(COL_BG);
 
-  gfx->setTextColor(COL_HAPPY);
+  gfx->setTextColor(COL_TEXT);
   gfx->setTextSize(2);
 
   gfx->setCursor(70, 110);
@@ -690,6 +710,10 @@ void loop() {
 
     dizzyUntil = now + DIZZY_DURATION_MS;
     if (mood != MOOD_DIZZY) {
+      if (friendExcitementDrawn) {
+        clearEyeRegion(curX, friendExcitementEyeY);
+        friendExcitementDrawn = false;
+      }
       mood = MOOD_DIZZY;
 
       // KEY FIX: wipe old rounded-rect pads so there are NO blocks behind spirals
@@ -753,6 +777,27 @@ void loop() {
     }
   }
 
+  uint32_t reactionNow = millis();
+  if (friendReunionPending) {
+    friendReunionPending = false;
+    tone(BUZZER_PIN, 1450, 120);
+    if (mood == MOOD_DIZZY) friendExcitementPending = true;
+    else startFriendExcitement(reactionNow);
+  }
+  if (friendExcitementPending && mood != MOOD_DIZZY) {
+    startFriendExcitement(reactionNow);
+  }
+
+  if (friendExcitementActive) {
+    if (mood == MOOD_DIZZY && !friendExcitementPaused) {
+      friendExcitementPaused = true;
+      friendExcitementPauseStarted = reactionNow;
+    } else if (mood != MOOD_DIZZY && friendExcitementPaused) {
+      friendExcitementUntil += reactionNow - friendExcitementPauseStarted;
+      friendExcitementPaused = false;
+    }
+  }
+
   /* -------- frame pacing -------- */
   uint32_t frameMS =
     (mood == MOOD_SLEEP) ? FRAME_MS_SLEEP :
@@ -762,6 +807,14 @@ void loop() {
   static uint32_t lastDraw = 0;
   if (now - lastDraw < frameMS) return;
   lastDraw = now;
+
+  if (friendExcitementActive && !friendExcitementPaused &&
+      (int32_t)(now - friendExcitementUntil) >= 0) {
+    if (friendExcitementDrawn) clearEyeRegion(curX, friendExcitementEyeY);
+    friendExcitementActive = false;
+    friendExcitementDrawn = false;
+    forceRedraw();
+  }
 
   /* ===================== RENDER ===================== */
   if (mood == MOOD_DIZZY) {
@@ -779,6 +832,22 @@ void loop() {
     prevWobX = wobX;
     prevWobY = wobY;
 
+    setBacklight(255);
+    return;
+  }
+
+  if (friendExcitementActive) {
+    int eyeY = curY + (((now / 180) % 2) ? -DINO_FRIEND_EXCITEMENT_BOUNCE_PIXELS : 0);
+    if (!friendExcitementDrawn) {
+      clearEyeRegion(curX, curY);
+      friendExcitementDrawn = true;
+      friendExcitementEyeY = eyeY;
+      drawHappyRectEyes(EYE_SIZE, curX, eyeY, COL_HAPPY);
+    } else if (eyeY != friendExcitementEyeY) {
+      clearEyeRegion(curX, friendExcitementEyeY);
+      friendExcitementEyeY = eyeY;
+      drawHappyRectEyes(EYE_SIZE, curX, eyeY, COL_HAPPY);
+    }
     setBacklight(255);
     return;
   }
