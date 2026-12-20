@@ -1,7 +1,7 @@
 // RoboEyes_QMI8658_Full_Sketch_ShakeOnlyDizzy.ino
 // - LCD pins locked to your board
 // - QMI8658 on I2C: SDA=11, SCL=10
-// - HAPPY (green), ANGRY (red + micro-shake) after 10 min idle, SLEEP after 15 min idle
+// - Profile-colored happy eyes, ANGRY (red + micro-shake) after 10 min idle, SLEEP after 15 min idle
 // - DIZZY requires a REAL shake (tap-resistant), green spirals on black (no blocks)
 // - Smooth blink easing, minimal redraw (no flicker), backlight breath in sleep
 
@@ -265,6 +265,26 @@ static void drawHappyRectEyes(int eyeH, int offX, int offY, uint16_t color) {
   gfx->fillRoundRect(baseX + EYE_SIZE + EYE_GAP, baseY, EYE_SIZE, eyeH, rad, color);
 }
 
+static void drawFriendSparkle(int cx, int cy, uint16_t color) {
+  int width = gfx->width();
+  int height = gfx->height();
+  if (cx < 2 || cy < 2 || cx >= width - 2 || cy >= height - 2) return;
+
+  gfx->drawLine(cx - 2, cy, cx + 2, cy, color);
+  gfx->drawLine(cx, cy - 2, cx, cy + 2, color);
+}
+
+static void drawFriendSparkles(int offX, int offY) {
+  int pairW = EYE_SIZE * 2 + EYE_GAP;
+  int baseX = (gfx->width() - pairW) / 2 + offX;
+  int baseY = (gfx->height() - EYE_SIZE) / 2 + offY;
+
+  drawFriendSparkle(baseX + 12, baseY - 5, COL_HAPPY);
+  drawFriendSparkle(baseX - 5, baseY + EYE_SIZE / 3, COL_HAPPY);
+  drawFriendSparkle(baseX + pairW - 12, baseY - 5, COL_HAPPY);
+  drawFriendSparkle(baseX + pairW + 5, baseY + EYE_SIZE / 3, COL_HAPPY);
+}
+
 static void drawAngryRectEyes(int eyeH, int offX, int offY, uint16_t color) {
   eyeH = clampi(eyeH, 1, EYE_SIZE);
   int w = gfx->width(), h = gfx->height();
@@ -453,8 +473,12 @@ static char friendName[32] = {};
 static uint32_t friendLastSeenMs = 0;
 static uint32_t lastFriendHelloMs = 0;
 static uint32_t friendExcitementUntil = 0;
+static uint32_t friendExcitementStarted = 0;
 static uint32_t friendExcitementPauseStarted = 0;
 static int friendExcitementEyeY = 0;
+static bool friendGreetingSecondNotePending = false;
+static uint32_t friendGreetingSecondNoteAt = 0;
+static uint32_t friendGreetingStarted = 0;
 static portMUX_TYPE friendRxMux = portMUX_INITIALIZER_UNLOCKED;
 static FriendMessage pendingFriendMessage = {};
 static bool friendMessagePending = false;
@@ -560,7 +584,36 @@ static void startFriendExcitement(uint32_t now) {
   friendExcitementActive = true;
   friendExcitementPaused = false;
   friendExcitementDrawn = false;
+  friendExcitementStarted = now;
   friendExcitementUntil = now + DINO_FRIEND_EXCITEMENT_DURATION_MS;
+}
+
+static void startFriendGreeting(uint32_t now) {
+  friendGreetingStarted = now;
+  friendGreetingSecondNoteAt = now + 100;
+  friendGreetingSecondNotePending = true;
+  tone(BUZZER_PIN, 1100, 70);
+}
+
+static void updateFriendGreeting(uint32_t now) {
+  if (!friendGreetingSecondNotePending ||
+      (int32_t)(now - friendGreetingSecondNoteAt) < 0) return;
+
+  friendGreetingSecondNotePending = false;
+  if (now - friendGreetingStarted <= 250) tone(BUZZER_PIN, 1450, 100);
+}
+
+static int friendBounceOffset(uint32_t elapsedMs) {
+  const uint32_t BOUNCE_MS = 300;
+  if (elapsedMs >= BOUNCE_MS * 2) return 0;
+
+  uint32_t phase = elapsedMs % BOUNCE_MS;
+  uint32_t halfBounce = BOUNCE_MS / 2;
+  if (phase < halfBounce) {
+    return -(int)((DINO_FRIEND_EXCITEMENT_BOUNCE_PIXELS * phase) / halfBounce);
+  }
+  return -(int)((DINO_FRIEND_EXCITEMENT_BOUNCE_PIXELS *
+                 (BOUNCE_MS - phase)) / halfBounce);
 }
 
 /* ===================== SETUP ===================== */
@@ -780,10 +833,11 @@ void loop() {
   uint32_t reactionNow = millis();
   if (friendReunionPending) {
     friendReunionPending = false;
-    tone(BUZZER_PIN, 1450, 120);
+    startFriendGreeting(reactionNow);
     if (mood == MOOD_DIZZY) friendExcitementPending = true;
     else startFriendExcitement(reactionNow);
   }
+  updateFriendGreeting(reactionNow);
   if (friendExcitementPending && mood != MOOD_DIZZY) {
     startFriendExcitement(reactionNow);
   }
@@ -793,10 +847,14 @@ void loop() {
       friendExcitementPaused = true;
       friendExcitementPauseStarted = reactionNow;
     } else if (mood != MOOD_DIZZY && friendExcitementPaused) {
-      friendExcitementUntil += reactionNow - friendExcitementPauseStarted;
+      uint32_t pausedMs = reactionNow - friendExcitementPauseStarted;
+      friendExcitementUntil += pausedMs;
+      friendExcitementStarted += pausedMs;
       friendExcitementPaused = false;
     }
   }
+
+  uint32_t excitementNow = millis();
 
   /* -------- frame pacing -------- */
   uint32_t frameMS =
@@ -809,7 +867,7 @@ void loop() {
   lastDraw = now;
 
   if (friendExcitementActive && !friendExcitementPaused &&
-      (int32_t)(now - friendExcitementUntil) >= 0) {
+      (int32_t)(excitementNow - friendExcitementUntil) >= 0) {
     if (friendExcitementDrawn) clearEyeRegion(curX, friendExcitementEyeY);
     friendExcitementActive = false;
     friendExcitementDrawn = false;
@@ -837,16 +895,18 @@ void loop() {
   }
 
   if (friendExcitementActive) {
-    int eyeY = curY + (((now / 180) % 2) ? -DINO_FRIEND_EXCITEMENT_BOUNCE_PIXELS : 0);
+    int eyeY = curY + friendBounceOffset(excitementNow - friendExcitementStarted);
     if (!friendExcitementDrawn) {
       clearEyeRegion(curX, curY);
       friendExcitementDrawn = true;
       friendExcitementEyeY = eyeY;
       drawHappyRectEyes(EYE_SIZE, curX, eyeY, COL_HAPPY);
+      drawFriendSparkles(curX, eyeY);
     } else if (eyeY != friendExcitementEyeY) {
       clearEyeRegion(curX, friendExcitementEyeY);
       friendExcitementEyeY = eyeY;
       drawHappyRectEyes(EYE_SIZE, curX, eyeY, COL_HAPPY);
+      drawFriendSparkles(curX, eyeY);
     }
     setBacklight(255);
     return;

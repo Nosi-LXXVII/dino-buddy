@@ -19,4 +19,4 @@ static constexpr uint16_t DINO_EYE_COLOR = 0x9772;  // RGB565 soft green
 #endif
 
 static constexpr uint32_t DINO_FRIEND_EXCITEMENT_DURATION_MS = 3000;
-static constexpr int DINO_FRIEND_EXCITEMENT_BOUNCE_PIXELS = 3;
+static constexpr int DINO_FRIEND_EXCITEMENT_BOUNCE_PIXELS = 9;
