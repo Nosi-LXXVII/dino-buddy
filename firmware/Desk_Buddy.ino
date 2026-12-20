@@ -654,6 +654,10 @@ static void processDinoMailEmoji(const DinoMailRxEntry &entry) {
   if (hasSeenDinoMailEmoji(packet.senderMac, packet.sequence)) return;
   rememberDinoMailEmoji(packet.senderMac, packet.sequence);
 
+  if (packet.emojiCode == DINOMAIL_EMOJI_CODE_5) {
+    friendReunionPending = true;
+  }
+
   Serial.printf("DinoMail received emoji code %u from %s (seq %lu)\n",
                 (unsigned)packet.emojiCode, packet.senderName, (unsigned long)packet.sequence);
   sendDinoMailPacket(packet.senderMac, DINOMAIL_TYPE_ACK,
