@@ -84,6 +84,18 @@ ESP-NOW does not require either board to join a Wi-Fi access point. When
 updating the devices, discovery and DinoMail are unavailable until both boards
 are running compatible firmware.
 
+## Credits and attribution
+
+- **3D model and project inspiration:** [POD Desk Buddy Dinosaur on
+  MakerWorld](https://makerworld.com/en/models/2381901-pod-desk-buddy-dinosaur-open-sourse-project?from=search#profileId-2608355).
+- **Original firmware:** Chris Palangio (@Cpalangio),
+  [Desk_Buddy.ino sketch on Google Drive](https://drive.google.com/file/d/16C_QFULlQm57wSFjaegdW9vBgLdVf42t/view).
+  Dino Buddy's shared profiles, ESP-NOW discovery, DinoMail protocol and
+  reactions, and touch menu build on this original code.
+
+Please check each linked source for its applicable reuse terms. This repository's
+license does not replace or change the terms of the original model or code.
+
 ## Project status and roadmap
 
 The current firmware has been committed and pre-released. See
