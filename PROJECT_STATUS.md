@@ -1,68 +1,54 @@
-# Dino Buddy Status
+# Dino Buddy Project Status
 
-Date: 08/12/2026
+Last updated: 2026-12-20
 
-## Current Branch
+## Release status
 
-feature/touch-coordinate-test
+The current firmware has been committed and pre-released. No release tag or
+version number is recorded here; check the repository releases for the published
+pre-release details.
 
-## Latest Success
+## Completed milestones
 
-Touchscreen support is working.
+- **Core companion behavior:** animated eyes, startup greeting, dinosaur
+  identity, happy and angry moods, sleep mode, and shake-triggered dizzy mode.
+- **Shared Rex/Spike firmware:** one `Desk_Buddy.ino` sketch with identity,
+  eye color, and personality settings selected in `DinoConfig.h`.
+- **Touch interaction:** CST816T input, ordinary touch reactions and wake-up,
+  plus the long-press DinoMail menu.
+- **Friend discovery:** ESP-NOW HELLO broadcasts, friend identification by
+  station MAC, and missing-friend timeout.
+- **DinoMail transport:** versioned HELLO, EMOJI, and ACK packets; message
+  validation, sequence tracking, duplicate suppression, and acknowledgements.
+- **DinoMail reactions:** all six incoming emoji codes have reactions. The
+  reactions are non-blocking and defer to dizzy mode.
+- **DinoMail touchscreen menu:** six vector icons in a 3-by-2 grid, message
+  sending, send feedback, outside-tap cancellation, and inactivity timeout.
+- **Profile-specific reunion:** Rex and Spike have distinct eye colors,
+  reunion animations, sparkle timing, and greeting sounds.
 
-Observed output:
+## Current hardware and firmware
 
-Touch X:148 Y:74
-Touch X:162 Y:35
-Touch X:144 Y:41
+- Board: Waveshare ESP32-S3-Touch-LCD-1.69
+- Display: ST7789, 240 x 280
+- Motion sensor: QMI8658
+- Touch controller: CST816T
+- Buzzer: GPIO42
+- ESP-NOW operates without joining a Wi-Fi access point.
+- Arduino ESP32 Core 4.0.0 builds have been verified for both profiles.
 
-## Verified Hardware
+Select `DINO_PROFILE_REX` or `DINO_PROFILE_SPIKE` in
+`firmware/DinoConfig.h`, then upload the shared sketch to each board with its
+own profile.
 
-- ESP32-S3 Rev 2
-- 16 MB Flash
-- ST7789 Display
-- QMI8658 Accelerometer
-- CST816T Touch Controller
+## Next milestone
 
-## Verified Touch Controller
+Implement a friendship system that gives the dinosaurs a persistent or
+longer-term sense of their relationship. Keep random idle personality behaviors
+as a separate follow-up; they are not part of the current reunion personalities.
 
-- Address: 0x15
-- SDA: GPIO11
-- SCL: GPIO10
-- RST: GPIO13
-- INT: GPIO14
+## Not yet implemented
 
-## Working Features
-
-- Startup greeting
-- Dino identity
-- Happy mood
-- Angry mood
-- Sleep mode
-- Dizzy mode
-- Accelerometer
-- Touch coordinate detection
-
-## Next Task
-
-Convert continuous touch reports into single tap events.
-
-Goal:
-
-Touch screen once:
-
-Tap X:123 Y:45
-
-instead of repeated coordinate messages.
-
-After tap detection:
-
-- Happy chirp on tap
-- Wake from sleep on tap
-
-## Future Tasks
-
-- Touch gestures
-- Petting / hold detection
-- ESP-NOW friend discovery
-- Friendship system
+- Friendship meter and relationship progression
+- Persistent friendship or settings
+- Random idle behaviors driven by each dinosaur's personality
