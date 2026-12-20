@@ -6,16 +6,19 @@
 // - Smooth blink easing, minimal redraw (no flicker), backlight breath in sleep
 
 #include <Arduino.h>
+#include "DinoMailTypes.h"
 #include "DinoConfig.h"
 #include <Wire.h>
 #include <WiFi.h>
 #include <esp_now.h>
+#include <esp_mac.h>
 #include <Arduino_GFX_Library.h>
 #include <Arduino_DriveBus_Library.h>
 #include <QMI8658.h>
 #include <math.h>
 #include <memory>
 #include <string.h>
+#include <stdlib.h>
 
 String dinoName = DINO_NAME;
 String dinoVersion = "0.2.0";
@@ -460,16 +463,17 @@ static void forceRedraw() {
 /* ===================== ESP-NOW FRIEND DISCOVERY ===================== */
 static const uint32_t FRIEND_HELLO_INTERVAL_MS = 5000;
 static const uint32_t FRIEND_TIMEOUT_MS = 20000;
-static const uint8_t FRIEND_MESSAGE_HELLO = 1;
+static const uint8_t DINOMAIL_PROTOCOL_VERSION = 1;
+static const uint8_t DINOMAIL_EMOJI_COUNT = 6;
 static const uint8_t FRIEND_BROADCAST_ADDRESS[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-
-struct FriendMessage {
-  uint8_t type;
-  char name[32];
-};
+static const uint8_t DINOMAIL_RX_QUEUE_CAPACITY = 8;
+static const uint8_t DINOMAIL_SEEN_CACHE_CAPACITY = 16;
+static const uint8_t DINOMAIL_PENDING_ACK_CAPACITY = 4;
+static const uint32_t DINOMAIL_ACK_TIMEOUT_MS = 10000;
 
 static bool friendDiscoveryReady = false;
 static bool friendFound = false;
+static bool friendMacValid = false;
 static bool friendReunionPending = false;
 static bool friendExcitementPending = false;
 static bool friendExcitementActive = false;
@@ -488,24 +492,321 @@ static uint8_t friendExcitementSparklePhase = 0;
 static bool friendGreetingActive = false;
 static uint8_t friendGreetingNextNote = 0;
 static uint32_t friendGreetingNextNoteAt = 0;
+static uint8_t localMac[6] = {};
+static uint8_t friendMac[6] = {};
+static uint32_t dinoMailSequence = 0;
 static portMUX_TYPE friendRxMux = portMUX_INITIALIZER_UNLOCKED;
-static FriendMessage pendingFriendMessage = {};
-static bool friendMessagePending = false;
+static DinoMailRxEntry dinoMailRxQueue[DINOMAIL_RX_QUEUE_CAPACITY] = {};
+static uint8_t dinoMailRxHead = 0;
+static uint8_t dinoMailRxTail = 0;
+static uint8_t dinoMailRxCount = 0;
+static uint32_t dinoMailRxDropped = 0;
+static DinoMailSeenEntry dinoMailSeen[DINOMAIL_SEEN_CACHE_CAPACITY] = {};
+static uint8_t dinoMailSeenNext = 0;
+static DinoMailPendingAck dinoMailPendingAcks[DINOMAIL_PENDING_ACK_CAPACITY] = {};
+static char dinoMailSerialLine[24] = {};
+static uint8_t dinoMailSerialLength = 0;
+static bool dinoMailSerialOverflow = false;
+static bool dinoMailSerialPreviousWasCR = false;
+
+static uint32_t nextDinoMailSequence() {
+  dinoMailSequence++;
+  if (dinoMailSequence == 0) dinoMailSequence++;
+  return dinoMailSequence;
+}
+
+static DinoMailPacket makeDinoMailPacket(uint8_t type, uint8_t emojiCode,
+                                         uint32_t sequence, const uint8_t *recipientMac) {
+  DinoMailPacket packet = {};
+  packet.version = DINOMAIL_PROTOCOL_VERSION;
+  packet.type = type;
+  packet.emojiCode = emojiCode;
+  packet.sequence = sequence;
+  memcpy(packet.senderMac, localMac, sizeof(localMac));
+  memcpy(packet.recipientMac, recipientMac, sizeof(packet.recipientMac));
+
+  size_t nameLength = dinoName.length();
+  if (nameLength >= sizeof(packet.senderName)) nameLength = sizeof(packet.senderName) - 1;
+  memcpy(packet.senderName, dinoName.c_str(), nameLength);
+  return packet;
+}
+
+static bool ensureDinoMailPeer(const uint8_t *mac) {
+  if (esp_now_is_peer_exist(mac)) return true;
+
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, mac, sizeof(peer.peer_addr));
+  peer.channel = 0;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  esp_err_t result = esp_now_add_peer(&peer);
+  if (result != ESP_OK) {
+    Serial.printf("DinoMail peer setup failed: %d\n", (int)result);
+    return false;
+  }
+  return true;
+}
+
+static bool sendDinoMailPacket(const uint8_t *destinationMac, uint8_t type,
+                               uint8_t emojiCode, uint32_t sequence) {
+  if (!ensureDinoMailPeer(destinationMac)) return false;
+
+  DinoMailPacket packet = makeDinoMailPacket(type, emojiCode, sequence, destinationMac);
+  esp_err_t result = esp_now_send(destinationMac, (const uint8_t *)&packet, sizeof(packet));
+  if (result != ESP_OK) {
+    Serial.printf("DinoMail send failed (type %u): %d\n", (unsigned)type, (int)result);
+    return false;
+  }
+  return true;
+}
 
 static void onFriendMessageReceived(const esp_now_recv_info_t *info,
                                    const uint8_t *data, int dataLength) {
-  (void)info;
-  if (dataLength != sizeof(FriendMessage)) return;
+  if (!info || !info->src_addr || !data ||
+      dataLength != (int)sizeof(DinoMailPacket)) return;
 
-  FriendMessage message;
-  memcpy(&message, data, sizeof(message));
-  if (message.type != FRIEND_MESSAGE_HELLO ||
-      memchr(message.name, '\0', sizeof(message.name)) == NULL) return;
+  DinoMailRxEntry entry = {};
+  memcpy(&entry.packet, data, sizeof(entry.packet));
+  memcpy(entry.sourceMac, info->src_addr, sizeof(entry.sourceMac));
 
   portENTER_CRITICAL(&friendRxMux);
-  pendingFriendMessage = message;
-  friendMessagePending = true;
+  if (dinoMailRxCount < DINOMAIL_RX_QUEUE_CAPACITY) {
+    dinoMailRxQueue[dinoMailRxTail] = entry;
+    dinoMailRxTail = (dinoMailRxTail + 1) % DINOMAIL_RX_QUEUE_CAPACITY;
+    dinoMailRxCount++;
+  } else {
+    dinoMailRxDropped++;
+  }
   portEXIT_CRITICAL(&friendRxMux);
+}
+
+static bool takeDinoMailMessage(DinoMailRxEntry &entry) {
+  bool available = false;
+  portENTER_CRITICAL(&friendRxMux);
+  if (dinoMailRxCount > 0) {
+    entry = dinoMailRxQueue[dinoMailRxHead];
+    dinoMailRxHead = (dinoMailRxHead + 1) % DINOMAIL_RX_QUEUE_CAPACITY;
+    dinoMailRxCount--;
+    available = true;
+  }
+  portEXIT_CRITICAL(&friendRxMux);
+  return available;
+}
+
+static bool isDinoMailPacketValid(const DinoMailRxEntry &entry) {
+  const DinoMailPacket &packet = entry.packet;
+  if (packet.version != DINOMAIL_PROTOCOL_VERSION || packet.sequence == 0 ||
+      packet.reserved != 0 ||
+      memcmp(packet.senderMac, entry.sourceMac, sizeof(packet.senderMac)) != 0 ||
+      memcmp(packet.senderMac, localMac, sizeof(packet.senderMac)) == 0 ||
+      memchr(packet.senderName, '\0', sizeof(packet.senderName)) == NULL ||
+      packet.senderName[0] == '\0') return false;
+
+  if (packet.type == DINOMAIL_TYPE_HELLO) {
+    return packet.emojiCode == 0 &&
+      memcmp(packet.recipientMac, FRIEND_BROADCAST_ADDRESS,
+             sizeof(packet.recipientMac)) == 0;
+  }
+
+  if (packet.type != DINOMAIL_TYPE_EMOJI && packet.type != DINOMAIL_TYPE_ACK) return false;
+  return packet.emojiCode >= 1 && packet.emojiCode <= DINOMAIL_EMOJI_COUNT &&
+    memcmp(packet.recipientMac, localMac, sizeof(packet.recipientMac)) == 0;
+}
+
+static bool hasSeenDinoMailEmoji(const uint8_t *senderMac, uint32_t sequence) {
+  for (uint8_t i = 0; i < DINOMAIL_SEEN_CACHE_CAPACITY; i++) {
+    if (dinoMailSeen[i].valid && dinoMailSeen[i].sequence == sequence &&
+        memcmp(dinoMailSeen[i].senderMac, senderMac, sizeof(dinoMailSeen[i].senderMac)) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void rememberDinoMailEmoji(const uint8_t *senderMac, uint32_t sequence) {
+  DinoMailSeenEntry &entry = dinoMailSeen[dinoMailSeenNext];
+  entry.valid = true;
+  memcpy(entry.senderMac, senderMac, sizeof(entry.senderMac));
+  entry.sequence = sequence;
+  dinoMailSeenNext = (dinoMailSeenNext + 1) % DINOMAIL_SEEN_CACHE_CAPACITY;
+}
+
+static void processDinoMailHello(const DinoMailRxEntry &entry, uint32_t now) {
+  if (!ensureDinoMailPeer(entry.sourceMac)) return;
+
+  bool sameFriend = friendFound && friendMacValid &&
+    memcmp(friendMac, entry.packet.senderMac, sizeof(friendMac)) == 0;
+  memcpy(friendName, entry.packet.senderName, sizeof(entry.packet.senderName));
+  friendName[sizeof(entry.packet.senderName)] = '\0';
+  memcpy(friendMac, entry.packet.senderMac, sizeof(friendMac));
+  friendMacValid = true;
+  friendLastSeenMs = now;
+
+  if (!sameFriend) {
+    friendFound = true;
+    friendReunionPending = true;
+    Serial.printf("Friend found: %s\n", friendName);
+  }
+}
+
+static void processDinoMailEmoji(const DinoMailRxEntry &entry) {
+  const DinoMailPacket &packet = entry.packet;
+  if (hasSeenDinoMailEmoji(packet.senderMac, packet.sequence)) return;
+  rememberDinoMailEmoji(packet.senderMac, packet.sequence);
+
+  Serial.printf("DinoMail received emoji code %u from %s (seq %lu)\n",
+                (unsigned)packet.emojiCode, packet.senderName, (unsigned long)packet.sequence);
+  sendDinoMailPacket(packet.senderMac, DINOMAIL_TYPE_ACK,
+                     packet.emojiCode, packet.sequence);
+}
+
+static void processDinoMailAck(const DinoMailRxEntry &entry) {
+  const DinoMailPacket &packet = entry.packet;
+  for (uint8_t i = 0; i < DINOMAIL_PENDING_ACK_CAPACITY; i++) {
+    DinoMailPendingAck &pending = dinoMailPendingAcks[i];
+    if (pending.active && pending.sequence == packet.sequence &&
+        pending.emojiCode == packet.emojiCode &&
+        memcmp(pending.peerMac, entry.sourceMac, sizeof(pending.peerMac)) == 0) {
+      pending.active = false;
+      Serial.printf("DinoMail ACK received for code %u (seq %lu)\n",
+                    (unsigned)packet.emojiCode, (unsigned long)packet.sequence);
+      return;
+    }
+  }
+  Serial.printf("DinoMail unmatched ACK ignored (seq %lu)\n",
+                (unsigned long)packet.sequence);
+}
+
+static void processFriendDiscovery(uint32_t now) {
+  DinoMailRxEntry entry;
+  while (takeDinoMailMessage(entry)) {
+    if (!isDinoMailPacketValid(entry)) continue;
+
+    if (entry.packet.type == DINOMAIL_TYPE_HELLO) {
+      processDinoMailHello(entry, now);
+    } else if (entry.packet.type == DINOMAIL_TYPE_EMOJI) {
+      processDinoMailEmoji(entry);
+    } else if (entry.packet.type == DINOMAIL_TYPE_ACK) {
+      processDinoMailAck(entry);
+    }
+  }
+
+  uint32_t dropped = 0;
+  portENTER_CRITICAL(&friendRxMux);
+  dropped = dinoMailRxDropped;
+  dinoMailRxDropped = 0;
+  portEXIT_CRITICAL(&friendRxMux);
+  if (dropped > 0) Serial.printf("DinoMail RX queue dropped %lu packet(s)\n",
+                                 (unsigned long)dropped);
+
+  if (friendFound && now - friendLastSeenMs >= FRIEND_TIMEOUT_MS) {
+    Serial.printf("Friend missing: %s\n", friendName);
+    friendFound = false;
+  }
+
+  if (friendDiscoveryReady && now - lastFriendHelloMs >= FRIEND_HELLO_INTERVAL_MS) {
+    lastFriendHelloMs = now;
+    sendDinoMailPacket(FRIEND_BROADCAST_ADDRESS, DINOMAIL_TYPE_HELLO, 0,
+                       nextDinoMailSequence());
+  }
+}
+
+static void expireDinoMailPendingAcks(uint32_t now) {
+  for (uint8_t i = 0; i < DINOMAIL_PENDING_ACK_CAPACITY; i++) {
+    DinoMailPendingAck &pending = dinoMailPendingAcks[i];
+    if (pending.active && now - pending.sentAt >= DINOMAIL_ACK_TIMEOUT_MS) {
+      pending.active = false;
+      Serial.printf("DinoMail ACK timeout (seq %lu)\n",
+                    (unsigned long)pending.sequence);
+    }
+  }
+}
+
+static void sendTestDinoMailEmoji(uint8_t emojiCode, uint32_t now) {
+  if (!friendFound || !friendMacValid) {
+    Serial.println("DinoMail test unavailable: friend not found");
+    return;
+  }
+
+  int pendingIndex = -1;
+  for (uint8_t i = 0; i < DINOMAIL_PENDING_ACK_CAPACITY; i++) {
+    if (!dinoMailPendingAcks[i].active) {
+      pendingIndex = i;
+      break;
+    }
+  }
+  if (pendingIndex < 0) {
+    Serial.println("DinoMail test unavailable: waiting for ACKs");
+    return;
+  }
+
+  uint32_t sequence = nextDinoMailSequence();
+  if (!sendDinoMailPacket(friendMac, DINOMAIL_TYPE_EMOJI, emojiCode, sequence)) return;
+
+  DinoMailPendingAck &pending = dinoMailPendingAcks[pendingIndex];
+  pending.active = true;
+  memcpy(pending.peerMac, friendMac, sizeof(pending.peerMac));
+  pending.sequence = sequence;
+  pending.sentAt = now;
+  pending.emojiCode = emojiCode;
+  Serial.printf("DinoMail test sent code %u to %s (seq %lu)\n",
+                (unsigned)emojiCode, friendName, (unsigned long)sequence);
+}
+
+static void processDinoMailSerialCommands(uint32_t now) {
+  while (Serial.available() > 0) {
+    int input = Serial.read();
+    if (input < 0) break;
+    char ch = (char)input;
+
+    if (ch == '\n' && dinoMailSerialPreviousWasCR) {
+      dinoMailSerialPreviousWasCR = false;
+      continue;
+    }
+
+    if (ch == '\r' || ch == '\n') {
+      dinoMailSerialPreviousWasCR = ch == '\r';
+      if (dinoMailSerialOverflow) {
+        Serial.println("DinoMail command too long (maximum 23 characters)");
+      } else if (dinoMailSerialLength > 0) {
+        dinoMailSerialLine[dinoMailSerialLength] = '\0';
+        if (strncmp(dinoMailSerialLine, "emoji ", 6) != 0) {
+          Serial.printf("DinoMail invalid command \"%s\"; use emoji 1..6\n",
+                        dinoMailSerialLine);
+        } else {
+          char *argument = dinoMailSerialLine + 6;
+          char *numberEnd = NULL;
+          long code = strtol(argument, &numberEnd, 10);
+          if (numberEnd == argument) {
+            Serial.printf("DinoMail invalid command \"%s\"; use emoji 1..6\n",
+                          dinoMailSerialLine);
+          } else {
+            while (*numberEnd == ' ' || *numberEnd == '\t') numberEnd++;
+            if (*numberEnd != '\0') {
+              Serial.printf("DinoMail invalid command \"%s\"; use emoji 1..6\n",
+                            dinoMailSerialLine);
+            } else if (code < 1 || code > DINOMAIL_EMOJI_COUNT) {
+              Serial.printf("DinoMail emoji code %ld is out of range; use 1..6\n", code);
+            } else {
+              sendTestDinoMailEmoji((uint8_t)code, now);
+            }
+          }
+        }
+      }
+
+      dinoMailSerialLength = 0;
+      dinoMailSerialOverflow = false;
+      continue;
+    }
+
+    dinoMailSerialPreviousWasCR = false;
+    if (!dinoMailSerialOverflow &&
+        dinoMailSerialLength < sizeof(dinoMailSerialLine) - 1) {
+      dinoMailSerialLine[dinoMailSerialLength++] = ch;
+    } else {
+      dinoMailSerialOverflow = true;
+    }
+  }
 }
 
 static void startFriendDiscovery() {
@@ -513,6 +814,26 @@ static void startFriendDiscovery() {
     Serial.println("ESP-NOW Wi-Fi mode setup failed");
     return;
   }
+
+  esp_err_t macResult = esp_read_mac(localMac, ESP_MAC_WIFI_STA);
+  if (macResult != ESP_OK) {
+    Serial.printf("DinoMail station MAC read failed: %d\n", (int)macResult);
+    return;
+  }
+
+  bool macAvailable = false;
+  for (uint8_t i = 0; i < sizeof(localMac); i++) {
+    if (localMac[i] != 0) macAvailable = true;
+  }
+  if (!macAvailable) {
+    Serial.println("DinoMail local MAC unavailable");
+    return;
+  }
+  Serial.printf("DinoMail local MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
+                (unsigned)localMac[0], (unsigned)localMac[1],
+                (unsigned)localMac[2], (unsigned)localMac[3],
+                (unsigned)localMac[4], (unsigned)localMac[5]);
+  dinoMailSequence = esp_random();
 
   esp_err_t result = esp_now_init();
   if (result != ESP_OK) {
@@ -526,65 +847,12 @@ static void startFriendDiscovery() {
     return;
   }
 
-  esp_now_peer_info_t peer = {};
-  memcpy(peer.peer_addr, FRIEND_BROADCAST_ADDRESS, sizeof(FRIEND_BROADCAST_ADDRESS));
-  peer.channel = 0;
-  peer.ifidx = WIFI_IF_STA;
-  peer.encrypt = false;
-  result = esp_now_add_peer(&peer);
-  if (result != ESP_OK) {
-    Serial.printf("ESP-NOW broadcast peer setup failed: %d\n", (int)result);
-    return;
-  }
+  if (!ensureDinoMailPeer(FRIEND_BROADCAST_ADDRESS)) return;
 
   friendDiscoveryReady = true;
   lastFriendHelloMs = millis() - FRIEND_HELLO_INTERVAL_MS;
-  Serial.println("ESP-NOW friend discovery ready");
-}
-
-static void processFriendDiscovery(uint32_t now) {
-  FriendMessage message;
-  bool hasMessage = false;
-
-  portENTER_CRITICAL(&friendRxMux);
-  if (friendMessagePending) {
-    message = pendingFriendMessage;
-    friendMessagePending = false;
-    hasMessage = true;
-  }
-  portEXIT_CRITICAL(&friendRxMux);
-
-  if (hasMessage && strcmp(message.name, dinoName.c_str()) != 0) {
-    bool sameFriend = friendFound && strcmp(friendName, message.name) == 0;
-    memcpy(friendName, message.name, sizeof(friendName));
-    friendName[sizeof(friendName) - 1] = '\0';
-    friendLastSeenMs = now;
-    if (!sameFriend) {
-      friendFound = true;
-      friendReunionPending = true;
-      Serial.printf("Friend found: %s\n", friendName);
-    }
-  }
-
-  if (friendFound && now - friendLastSeenMs >= FRIEND_TIMEOUT_MS) {
-    Serial.printf("Friend missing: %s\n", friendName);
-    friendFound = false;
-  }
-
-  if (friendDiscoveryReady && now - lastFriendHelloMs >= FRIEND_HELLO_INTERVAL_MS) {
-    FriendMessage hello = {};
-    hello.type = FRIEND_MESSAGE_HELLO;
-    size_t nameLength = dinoName.length();
-    if (nameLength >= sizeof(hello.name)) nameLength = sizeof(hello.name) - 1;
-    memcpy(hello.name, dinoName.c_str(), nameLength);
-
-    lastFriendHelloMs = now;
-    esp_err_t result = esp_now_send(FRIEND_BROADCAST_ADDRESS,
-                                    (const uint8_t *)&hello, sizeof(hello));
-    if (result != ESP_OK) {
-      Serial.printf("ESP-NOW HELLO send failed: %d\n", (int)result);
-    }
-  }
+  Serial.println("ESP-NOW DinoMail ready");
+  Serial.println("DinoMail test command: emoji 1..6");
 }
 
 static void clearFriendExcitementFrame() {
@@ -757,6 +1025,8 @@ void setup() {
 void loop() {
   uint32_t now = millis();
   processFriendDiscovery(now);
+  expireDinoMailPendingAcks(now);
+  processDinoMailSerialCommands(now);
 
   if (readTouchCoordinates()) {
     lastActive = now;

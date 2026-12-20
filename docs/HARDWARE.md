@@ -55,6 +55,20 @@ QMI8658
 - Sleep mode
 - Shake-to-dizzy mode
 - ESP-NOW friend discovery (5-second HELLO broadcasts, 20-second missing timeout)
+- DinoMail Stage 1 (versioned HELLO/EMOJI/ACK packets; numeric codes 1-6)
+
+## DinoMail Stage 1 Test
+
+Both boards must be running the same DinoMail protocol version. Upload the shared
+sketch to Rex on COM12 with `DINO_PROFILE_REX`, then select `DINO_PROFILE_SPIKE`
+and upload it to Spike on COM13. During this one-at-a-time update, discovery and
+DinoMail messages are unavailable between the old and new firmware; communication
+resumes after both boards run the updated sketch.
+
+Open each board's Serial Monitor at 115200 baud with a newline line ending. Wait
+for `Friend found: <name>`, then enter `emoji 1` through `emoji 6` on either
+board. The sender should report an ACK and the receiver should log the numeric
+code. Stage 1 does not display or play anything for received emoji messages.
 
 ## Planned Features
 
