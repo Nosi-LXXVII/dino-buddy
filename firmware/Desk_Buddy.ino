@@ -469,6 +469,7 @@ static const uint8_t FRIEND_BROADCAST_ADDRESS[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 static const uint8_t DINOMAIL_RX_QUEUE_CAPACITY = 8;
 static const uint8_t DINOMAIL_SEEN_CACHE_CAPACITY = 16;
 static const uint8_t DINOMAIL_PENDING_ACK_CAPACITY = 4;
+static const uint8_t DINOMAIL_REACTION_QUEUE_CAPACITY = 8;
 static const uint32_t DINOMAIL_ACK_TIMEOUT_MS = 10000;
 
 static bool friendDiscoveryReady = false;
@@ -508,6 +509,21 @@ static char dinoMailSerialLine[24] = {};
 static uint8_t dinoMailSerialLength = 0;
 static bool dinoMailSerialOverflow = false;
 static bool dinoMailSerialPreviousWasCR = false;
+static uint8_t dinoMailReactionQueue[DINOMAIL_REACTION_QUEUE_CAPACITY] = {};
+static uint8_t dinoMailReactionHead = 0;
+static uint8_t dinoMailReactionTail = 0;
+static uint8_t dinoMailReactionCount = 0;
+static uint8_t dinoMailReactionCode = 0;
+static uint32_t dinoMailReactionStarted = 0;
+static bool dinoMailReactionPaused = false;
+static uint32_t dinoMailReactionPauseStarted = 0;
+static bool dinoMailReactionDrawn = false;
+static int dinoMailReactionEyeX = 0;
+static int dinoMailReactionEyeY = 0;
+static int dinoMailReactionEyeHeight = EYE_SIZE;
+static bool dinoMailReactionSoundActive = false;
+static uint8_t dinoMailReactionSoundStep = 0;
+static uint32_t dinoMailReactionSoundNextAt = 0;
 
 static uint32_t nextDinoMailSequence() {
   dinoMailSequence++;
@@ -631,6 +647,18 @@ static void rememberDinoMailEmoji(const uint8_t *senderMac, uint32_t sequence) {
   dinoMailSeenNext = (dinoMailSeenNext + 1) % DINOMAIL_SEEN_CACHE_CAPACITY;
 }
 
+static void queueDinoMailEmojiReaction(uint8_t emojiCode) {
+  if (dinoMailReactionCount >= DINOMAIL_REACTION_QUEUE_CAPACITY) {
+    Serial.printf("DinoMail reaction queue full; dropped code %u\n",
+                  (unsigned)emojiCode);
+    return;
+  }
+
+  dinoMailReactionQueue[dinoMailReactionTail] = emojiCode;
+  dinoMailReactionTail = (dinoMailReactionTail + 1) % DINOMAIL_REACTION_QUEUE_CAPACITY;
+  dinoMailReactionCount++;
+}
+
 static void processDinoMailHello(const DinoMailRxEntry &entry, uint32_t now) {
   if (!ensureDinoMailPeer(entry.sourceMac)) return;
 
@@ -656,6 +684,8 @@ static void processDinoMailEmoji(const DinoMailRxEntry &entry) {
 
   if (packet.emojiCode == DINOMAIL_EMOJI_CODE_5) {
     friendReunionPending = true;
+  } else {
+    queueDinoMailEmojiReaction(packet.emojiCode);
   }
 
   Serial.printf("DinoMail received emoji code %u from %s (seq %lu)\n",
@@ -901,6 +931,246 @@ static void updateFriendGreeting(uint32_t now) {
     friendGreetingNextNoteAt = now + DINO_GREETING_NOTE_DURATIONS_MS[note] +
                                DINO_GREETING_NOTE_GAP_MS;
   }
+}
+
+static void clearDinoMailReactionFrame() {
+  if (!dinoMailReactionDrawn) return;
+  clearEyeRegion(dinoMailReactionEyeX, dinoMailReactionEyeY);
+  dinoMailReactionDrawn = false;
+}
+
+static void drawDinoMailHeartEyes(int offX, int offY) {
+  int pairW = EYE_SIZE * 2 + EYE_GAP;
+  int baseX = (gfx->width() - pairW) / 2 + offX;
+  int centerY = (gfx->height() - EYE_SIZE) / 2 + offY + EYE_SIZE / 2;
+  int leftCenterX = baseX + EYE_SIZE / 2;
+  int rightCenterX = baseX + EYE_SIZE + EYE_GAP + EYE_SIZE / 2;
+
+  gfx->fillCircle(leftCenterX - 9, centerY - 8, 13, COL_HAPPY);
+  gfx->fillCircle(leftCenterX + 9, centerY - 8, 13, COL_HAPPY);
+  gfx->fillTriangle(leftCenterX - 23, centerY - 1,
+                    leftCenterX + 23, centerY - 1,
+                    leftCenterX, centerY + 27, COL_HAPPY);
+  gfx->fillCircle(rightCenterX - 9, centerY - 8, 13, COL_HAPPY);
+  gfx->fillCircle(rightCenterX + 9, centerY - 8, 13, COL_HAPPY);
+  gfx->fillTriangle(rightCenterX - 23, centerY - 1,
+                    rightCenterX + 23, centerY - 1,
+                    rightCenterX, centerY + 27, COL_HAPPY);
+}
+
+static void drawDinoMailSurpriseEyes(int offX, int offY) {
+  const int eyeWidth = 86;
+  const int eyeHeight = 96;
+  const int eyeGap = EYE_GAP;
+  int pairW = eyeWidth * 2 + eyeGap;
+  int baseX = (gfx->width() - pairW) / 2 + offX;
+  int baseY = (gfx->height() - eyeHeight) / 2 + offY;
+  int radius = 20;
+
+  gfx->fillRoundRect(baseX, baseY, eyeWidth, eyeHeight, radius, COL_HAPPY);
+  gfx->fillRoundRect(baseX + eyeWidth + eyeGap, baseY,
+                     eyeWidth, eyeHeight, radius, COL_HAPPY);
+}
+
+static uint32_t dinoMailReactionDuration(uint8_t emojiCode) {
+  switch (emojiCode) {
+    case DINOMAIL_EMOJI_CODE_1:
+    case DINOMAIL_EMOJI_CODE_4:
+      return 3000;
+    case DINOMAIL_EMOJI_CODE_2:
+    case DINOMAIL_EMOJI_CODE_3:
+    case DINOMAIL_EMOJI_CODE_6:
+      return 2000;
+    default:
+      return 0;
+  }
+}
+
+static void startDinoMailReaction(uint8_t emojiCode, uint32_t now) {
+  dinoMailReactionCode = emojiCode;
+  dinoMailReactionStarted = now;
+  dinoMailReactionPaused = false;
+  dinoMailReactionDrawn = false;
+  dinoMailReactionSoundActive = true;
+  dinoMailReactionSoundStep = 0;
+  dinoMailReactionSoundNextAt = now;
+}
+
+static void updateDinoMailReactionSound(uint32_t now) {
+  if (!dinoMailReactionSoundActive ||
+      (int32_t)(now - dinoMailReactionSoundNextAt) < 0) return;
+
+  if (dinoMailReactionCode == DINOMAIL_EMOJI_CODE_3) {
+    if (dinoMailReactionSoundStep >= 8) {
+      dinoMailReactionSoundActive = false;
+      return;
+    }
+
+    uint16_t frequency = 700 + dinoMailReactionSoundStep * 150;
+    tone(BUZZER_PIN, frequency, 35);
+    dinoMailReactionSoundStep++;
+    dinoMailReactionSoundNextAt = now + 22;
+    return;
+  }
+
+  static const uint16_t loveFrequencies[] = {780, 1040};
+  static const uint16_t loveDurations[] = {100, 130};
+  static const uint16_t giggleFrequencies[] = {1400, 1750, 1500};
+  static const uint16_t giggleDurations[] = {45, 55, 70};
+  static const uint16_t sleepyFrequencies[] = {650, 480};
+  static const uint16_t sleepyDurations[] = {170, 220};
+  static const uint16_t roarFrequencies[] = {240, 150};
+  static const uint16_t roarDurations[] = {130, 180};
+
+  const uint16_t *frequencies = NULL;
+  const uint16_t *durations = NULL;
+  uint8_t noteCount = 0;
+  uint16_t noteGap = 40;
+  switch (dinoMailReactionCode) {
+    case DINOMAIL_EMOJI_CODE_1:
+      frequencies = loveFrequencies;
+      durations = loveDurations;
+      noteCount = sizeof(loveFrequencies) / sizeof(loveFrequencies[0]);
+      noteGap = 75;
+      break;
+    case DINOMAIL_EMOJI_CODE_2:
+      frequencies = giggleFrequencies;
+      durations = giggleDurations;
+      noteCount = sizeof(giggleFrequencies) / sizeof(giggleFrequencies[0]);
+      noteGap = 30;
+      break;
+    case DINOMAIL_EMOJI_CODE_4:
+      frequencies = sleepyFrequencies;
+      durations = sleepyDurations;
+      noteCount = sizeof(sleepyFrequencies) / sizeof(sleepyFrequencies[0]);
+      noteGap = 110;
+      break;
+    case DINOMAIL_EMOJI_CODE_6:
+      frequencies = roarFrequencies;
+      durations = roarDurations;
+      noteCount = sizeof(roarFrequencies) / sizeof(roarFrequencies[0]);
+      noteGap = 45;
+      break;
+    default:
+      dinoMailReactionSoundActive = false;
+      return;
+  }
+
+  if (dinoMailReactionSoundStep >= noteCount) {
+    dinoMailReactionSoundActive = false;
+    return;
+  }
+
+  uint8_t note = dinoMailReactionSoundStep++;
+  tone(BUZZER_PIN, frequencies[note], durations[note]);
+  dinoMailReactionSoundNextAt = now + durations[note] + noteGap;
+}
+
+static void processDinoMailReactions(uint32_t now) {
+  bool blocked = mood == MOOD_DIZZY || friendExcitementActive;
+  if (dinoMailReactionCode != 0 && blocked && !dinoMailReactionPaused) {
+    clearDinoMailReactionFrame();
+    dinoMailReactionPaused = true;
+    dinoMailReactionPauseStarted = now;
+  } else if (dinoMailReactionCode != 0 && !blocked && dinoMailReactionPaused) {
+    uint32_t pausedMs = now - dinoMailReactionPauseStarted;
+    dinoMailReactionStarted += pausedMs;
+    dinoMailReactionSoundNextAt += pausedMs;
+    dinoMailReactionPaused = false;
+  }
+
+  if (dinoMailReactionCode != 0 && !dinoMailReactionPaused &&
+      now - dinoMailReactionStarted >= dinoMailReactionDuration(dinoMailReactionCode)) {
+    clearDinoMailReactionFrame();
+    dinoMailReactionCode = 0;
+    dinoMailReactionSoundActive = false;
+    forceRedraw();
+  }
+
+  if (dinoMailReactionCode == 0 && !blocked && dinoMailReactionCount > 0) {
+    uint8_t emojiCode = dinoMailReactionQueue[dinoMailReactionHead];
+    dinoMailReactionHead = (dinoMailReactionHead + 1) % DINOMAIL_REACTION_QUEUE_CAPACITY;
+    dinoMailReactionCount--;
+    startDinoMailReaction(emojiCode, now);
+  }
+
+  if (dinoMailReactionCode != 0 && !dinoMailReactionPaused) {
+    updateDinoMailReactionSound(now);
+  }
+}
+
+static void drawDinoMailReactionFrame(uint32_t elapsedMs) {
+  int eyeX = 0;
+  int eyeY = 0;
+  int eyeHeight = EYE_SIZE;
+
+  switch (dinoMailReactionCode) {
+    case DINOMAIL_EMOJI_CODE_2:
+      eyeY = (elapsedMs / 240) % 2 == 0 ? -5 : 5;
+      break;
+    case DINOMAIL_EMOJI_CODE_3: {
+      uint8_t phase = (elapsedMs / 110) % 4;
+      eyeX = (phase == 0 || phase == 3) ? -4 : 4;
+      eyeY = (phase < 2) ? -3 : 3;
+      eyeHeight = 96;
+      break;
+    }
+    case DINOMAIL_EMOJI_CODE_4: {
+      const uint32_t halfDuration = 1500;
+      if (elapsedMs < halfDuration) {
+        float progress = easeInOut01((float)elapsedMs / halfDuration);
+        eyeHeight = EYE_SIZE - (int)(progress * (EYE_SIZE - 4));
+      } else {
+        float progress = easeInOut01((float)(elapsedMs - halfDuration) / halfDuration);
+        eyeHeight = 4 + (int)(progress * (EYE_SIZE - 4));
+      }
+      break;
+    }
+    case DINOMAIL_EMOJI_CODE_6: {
+      uint8_t phase = (elapsedMs / 90) % 4;
+      eyeX = (phase == 0 || phase == 3) ? -3 : 3;
+      eyeY = (phase < 2) ? -2 : 2;
+      break;
+    }
+    default:
+      break;
+  }
+
+  if (dinoMailReactionDrawn &&
+      eyeX == dinoMailReactionEyeX && eyeY == dinoMailReactionEyeY &&
+      eyeHeight == dinoMailReactionEyeHeight) return;
+
+  if (dinoMailReactionDrawn) {
+    clearDinoMailReactionFrame();
+  } else {
+    clearEyeRegion(curX, curY);
+    if (curX != 0 || curY != 0) clearEyeRegion(0, 0);
+  }
+
+  switch (dinoMailReactionCode) {
+    case DINOMAIL_EMOJI_CODE_1:
+      drawDinoMailHeartEyes(eyeX, eyeY);
+      break;
+    case DINOMAIL_EMOJI_CODE_2:
+      drawSleepLines(10, eyeX, eyeY, COL_HAPPY);
+      break;
+    case DINOMAIL_EMOJI_CODE_3:
+      drawDinoMailSurpriseEyes(eyeX, eyeY);
+      break;
+    case DINOMAIL_EMOJI_CODE_4:
+      drawHappyRectEyes(eyeHeight, eyeX, eyeY, COL_HAPPY);
+      break;
+    case DINOMAIL_EMOJI_CODE_6:
+      drawAngryRectEyes(EYE_SIZE, eyeX, eyeY, COL_HAPPY);
+      break;
+    default:
+      return;
+  }
+
+  dinoMailReactionEyeX = eyeX;
+  dinoMailReactionEyeY = eyeY;
+  dinoMailReactionEyeHeight = eyeHeight;
+  dinoMailReactionDrawn = true;
 }
 
 static int friendBounceOffset(uint32_t elapsedMs) {
@@ -1177,6 +1447,7 @@ void loop() {
     }
   }
 
+  processDinoMailReactions(reactionNow);
   uint32_t excitementNow = millis();
 
   /* -------- frame pacing -------- */
@@ -1256,6 +1527,11 @@ void loop() {
                          friendExcitementEyeHeight, sparklePhase, COL_HAPPY);
     }
     setBacklight(255);
+    return;
+  }
+
+  if (dinoMailReactionCode != 0 && !dinoMailReactionPaused) {
+    drawDinoMailReactionFrame(excitementNow - dinoMailReactionStarted);
     return;
   }
 
