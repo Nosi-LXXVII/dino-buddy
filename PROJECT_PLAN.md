@@ -61,6 +61,17 @@ Rex and Spike continue to use one sketch, with profile-specific settings in
 - Integrate friendship progression and personality into their interactions
 - Verify the complete experience on both boards
 
+## Future development
+
+- Add Bluetooth connectivity for phone-linked features
+- Add a countdown timer that can be set and controlled from the touchscreen
+- React to incoming phone calls and text messages over Bluetooth; investigate
+  the phone-side app, operating-system permissions, and Bluetooth support needed
+  to deliver these notifications reliably
+- Enable firmware updates through a webpage
+- Let users customize the buddy's visual style (such as colors, skins, and
+  accessories) and personality or behavior
+
 ## Out of scope for the current pre-release
 
 - Friendship meter or persistent relationship data
